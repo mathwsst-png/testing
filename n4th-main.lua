@@ -1,5 +1,5 @@
 --[[
-    PASSIVE SCANNER v1.2.4
+    PASSIVE SCANNER v1.2.5
     Tujuan:
       - Memindai script/module yang terlihat dari sisi client.
       - Mencari indikasi Kick, Disconnect, Teleport, Shutdown, dan pola timer.
@@ -11,7 +11,7 @@
       - Pembacaan Source/decompile bergantung pada kemampuan executor.
 ]]
 
-local SCANNER_VERSION = "v1.2.4" -- Versi UI scanner.
+local SCANNER_VERSION = "v1.2.5" -- Versi UI scanner.
 local SCANNER_UPDATE_URL = "https://raw.githubusercontent.com/mathwsst-png/testing/refs/heads/main/n4th-main.lua"
 
 local Players = game:GetService("Players")
@@ -656,14 +656,15 @@ local function makeButton(text, x, width)
     return b
 end
 
-local scanButton = makeButton("MULAI SCAN", 12, 112)
-local copyButton = makeButton("COPY LOG", 132, 96)
-local updateButton = makeButton("REFRESH", 236, 92)
-local clearButton = makeButton("CLEAR LOG", 336, 96)
-local closeButton = makeButton("TUTUP", 480, 68)
+local scanButton = makeButton("MULAI SCAN", 12, 100)
+local copyButton = makeButton("COPY LOG", 118, 84)
+local dumpButton = makeButton("DUMP", 208, 66)
+local updateButton = makeButton("REFRESH", 280, 78)
+local clearButton = makeButton("CLEAR LOG", 364, 84)
+local closeButton = makeButton("TUTUP", 454, 94)
 
 local status = Instance.new("TextLabel")
-status.Size = UDim2.new(1, -24, 0, 22)
+status.Size = UDim2.new(1, -236, 0, 22)
 status.Position = UDim2.fromOffset(12, 114)
 status.BackgroundTransparency = 1
 status.Font = Enum.Font.Gotham
@@ -672,6 +673,23 @@ status.TextColor3 = Color3.fromRGB(120, 205, 150)
 status.TextSize = 11
 status.TextXAlignment = Enum.TextXAlignment.Left
 status.Parent = frame
+
+-- Kotak nama script untuk tombol DUMP (cocok sebagian nama, tidak peka huruf besar/kecil).
+local dumpInput = Instance.new("TextBox")
+dumpInput.Name = "DumpInput"
+dumpInput.Size = UDim2.fromOffset(200, 24)
+dumpInput.Position = UDim2.fromOffset(348, 113)
+dumpInput.BackgroundColor3 = Color3.fromRGB(11, 13, 16)
+dumpInput.BorderSizePixel = 0
+dumpInput.Font = Enum.Font.Code
+dumpInput.PlaceholderText = "nama script, mis. CoreGuiWatch"
+dumpInput.PlaceholderColor3 = Color3.fromRGB(110, 118, 130)
+dumpInput.Text = ""
+dumpInput.TextColor3 = Color3.fromRGB(205, 212, 222)
+dumpInput.TextSize = 11
+dumpInput.ClearTextOnFocus = false
+dumpInput.Parent = frame
+Instance.new("UICorner", dumpInput).CornerRadius = UDim.new(0, 6)
 
 local logFrame = Instance.new("ScrollingFrame")
 logFrame.Name = "Logs"
@@ -721,24 +739,28 @@ Instance.new("UICorner", reportBox).CornerRadius = UDim.new(0, 6)
 
 local BOX_LIMIT = 15000 -- TextBox Roblox bisa gagal menampilkan teks yang terlalu panjang.
 
-local function saveReportFile(report)
+local function saveTextFile(text, fileName)
     if type(writefile) == "function" then
-        local ok = pcall(writefile, "PassiveScanner_report.txt", report)
+        local ok = pcall(writefile, fileName, text)
         if ok then
-            addLog("Laporan lengkap juga disimpan ke file workspace executor: PassiveScanner_report.txt")
+            addLog("Teks lengkap juga disimpan ke file workspace executor: " .. fileName)
         end
     end
 end
 
-local function showReportBox(report)
-    report = sanitizeText(report)
-    saveReportFile(report)
-    if #report > BOX_LIMIT then
-        report = report:sub(1, BOX_LIMIT) .. "\n\n[... dipotong, laporan lengkap ada di file PassiveScanner_report.txt jika executor mendukung writefile ...]"
+local function showTextBox(text, fileName)
+    text = sanitizeText(text)
+    saveTextFile(text, fileName)
+    if #text > BOX_LIMIT then
+        text = text:sub(1, BOX_LIMIT) .. "\n\n[... dipotong, teks lengkap ada di file " .. fileName .. " jika executor mendukung writefile ...]"
     end
-    reportBox.Text = report
+    reportBox.Text = text
     reportBox.Visible = true
-    addLog("Salin manual: tekan lama di kotak laporan > Select All > Copy. Tekan COPY LOG lagi untuk menutup.")
+    addLog("Salin manual: tekan lama di kotak > Select All > Copy. Tekan COPY LOG lagi untuk menutup.")
+end
+
+local function showReportBox(report)
+    showTextBox(report, "PassiveScanner_report.txt")
 end
 
 local function refreshLog()
@@ -815,6 +837,65 @@ table.insert(Scanner.Connections, updateButton.MouseButton1Click:Connect(functio
     task.defer(function()
         Scanner.Cleanup()
         task.spawn(fn)
+    end)
+end))
+
+-- DUMP: baca (hanya baca) source satu/beberapa script yang namanya cocok, lalu salin ke clipboard.
+local function dumpScripts(query)
+    local q = tostring(query or ""):match("^%s*(.-)%s*$"):lower()
+    local scripts = collectScripts()
+
+    if q == "" then
+        addLog("DUMP: isi nama script di kotak kanan atas (contoh: CoreGuiWatch), lalu tekan DUMP. Daftar script:")
+        for _, obj in ipairs(scripts) do
+            addLog(" - " .. safeFullName(obj))
+        end
+        return
+    end
+
+    local parts, seenSources, matched, duplicates = {}, {}, 0, 0
+    for _, obj in ipairs(scripts) do
+        local fullName = safeFullName(obj)
+        if fullName:lower():find(q, 1, true) then
+            matched = matched + 1
+            local source, sourceType = getSource(obj)
+            if not source then
+                table.insert(parts, "-- ===== " .. fullName .. " : " .. tostring(sourceType) .. " =====")
+            elseif seenSources[source] then
+                duplicates = duplicates + 1
+                table.insert(parts, "-- ===== " .. fullName .. " : salinan identik dari " .. seenSources[source] .. " (tidak diulang) =====")
+            else
+                seenSources[source] = fullName
+                table.insert(parts, string.format("-- ===== %s (%s, %s, %d karakter) =====\n%s",
+                    fullName, obj.ClassName, sourceType, #source, source))
+            end
+        end
+    end
+
+    if matched == 0 then
+        addLog("DUMP: tidak ada script yang namanya mengandung '" .. q .. "'. Kosongkan kotak lalu tekan DUMP untuk melihat daftar.")
+        return
+    end
+
+    local text = table.concat(parts, "\n\n")
+    local copied, method = copyTextToClipboard(text)
+    showTextBox(text, "PassiveScanner_dump.txt")
+    addLog("DUMP: " .. matched .. " script cocok (" .. duplicates .. " salinan identik), " .. #text .. " karakter.")
+    if copied then
+        addLog("Dump disalin via " .. method .. ". Jika paste kosong, salin dari kotak atau file PassiveScanner_dump.txt.")
+    else
+        addLog("Clipboard gagal: " .. method .. ". Salin manual dari kotak.")
+    end
+end
+
+table.insert(Scanner.Connections, dumpButton.MouseButton1Click:Connect(function()
+    if Scanner.Running then
+        addLog("DUMP dibatalkan: scanner sedang memindai.")
+        return
+    end
+    task.spawn(function()
+        local ok, err = pcall(dumpScripts, dumpInput.Text)
+        if not ok then addLog("DUMP error: " .. tostring(err)) end
     end)
 end))
 
