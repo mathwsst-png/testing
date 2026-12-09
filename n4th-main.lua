@@ -191,6 +191,49 @@ local function collectScripts()
     return found
 end
 
+local function buildScanReport(readable, unreadable)
+    local lines = {
+        "PASSIVE SCANNER - HASIL PEMINDAIAN",
+        "Waktu: " .. os.date("%Y-%m-%d %H:%M:%S"),
+        "Script terbaca: " .. tostring(readable),
+        "Script tidak terbaca: " .. tostring(unreadable),
+        "Jumlah temuan: " .. tostring(#Scanner.Results),
+        string.rep("=", 55),
+    }
+
+    if #Scanner.Results == 0 then
+        table.insert(lines, "Tidak ada pola yang cocok pada source yang berhasil dibaca.")
+    else
+        for index, result in ipairs(Scanner.Results) do
+            table.insert(lines, "")
+            table.insert(lines, string.format("[%d] [%s] %s", index, result.hit.severity, result.hit.name))
+            table.insert(lines, "Script: " .. result.script)
+            table.insert(lines, "Class: " .. tostring(result.class))
+            table.insert(lines, "Source: " .. tostring(result.sourceType))
+            table.insert(lines, "Keterangan: " .. result.hit.explanation)
+            table.insert(lines, "Potongan: " .. result.hit.excerpt)
+        end
+    end
+
+    table.insert(lines, "")
+    table.insert(lines, "CATATAN: Hasil berupa indikasi pola, bukan bukti pasti. Script server tersembunyi tidak dapat diperiksa dari client.")
+    return table.concat(lines, "\n")
+end
+
+local function copyScanReport(report)
+    local clipboardFunctions = {"setclipboard", "toclipboard"}
+    for _, functionName in ipairs(clipboardFunctions) do
+        local clipboardFunction = ENV[functionName] or _G[functionName]
+        if type(clipboardFunction) == "function" then
+            local ok = pcall(clipboardFunction, report)
+            if ok then
+                return true, functionName
+            end
+        end
+    end
+    return false, "fungsi clipboard tidak tersedia di executor"
+end
+
 local function scan()
     if Scanner.Running then return end
     Scanner.Running = true
@@ -217,6 +260,14 @@ local function scan()
         " | Temuan: " .. #Scanner.Results)
     if #Scanner.Results == 0 then
         addLog("Tidak ada pola yang cocok pada source yang berhasil dibaca. Ini bukan jaminan server bebas dari mekanisme tersebut.")
+    end
+
+    local report = buildScanReport(readable, unreadable)
+    local copied, method = copyScanReport(report)
+    if copied then
+        addLog("HASIL SCAN OTOMATIS DISALIN ke clipboard (" .. method .. ").")
+    else
+        addLog("Gagal auto-copy: " .. method .. ". Executor perlu mendukung setclipboard/toclipboard.")
     end
 end
 
