@@ -1,8 +1,8 @@
 --[[
-    PASSIVE SCANNER v1.2.5
+    PASSIVE SCANNER v1.2.6
     Tujuan:
       - Memindai script/module yang terlihat dari sisi client.
-      - Mencari indikasi Kick, Disconnect, Teleport, Shutdown, dan pola timer.
+      - Mencari indikasi Kick, Disconnect, Teleport, Shutdown, heartbeat/keepalive, dan pola timer.
       - Mencari KANDIDAT TIMER AUTO-KELUAR (Kick/Teleport + wait/delay/ambang waktu).
       - Memeriksa nama Remote/Value/Attribute yang berbau kick/afk/session/timer.
     Catatan:
@@ -11,7 +11,7 @@
       - Pembacaan Source/decompile bergantung pada kemampuan executor.
 ]]
 
-local SCANNER_VERSION = "v1.2.5" -- Versi UI scanner.
+local SCANNER_VERSION = "v1.2.6" -- Versi UI scanner.
 local SCANNER_UPDATE_URL = "https://raw.githubusercontent.com/mathwsst-png/testing/refs/heads/main/n4th-main.lua"
 
 local Players = game:GetService("Players")
@@ -102,6 +102,17 @@ local PATTERNS = {
      severity = "RENDAH", explanation = "Script memantau perubahan pesan error/disconnect."},
     {name = "WorldClosed", pattern = "WorldClosed",
      severity = "RENDAH", explanation = "Script merujuk event WorldClosed."},
+    -- Deteksi heartbeat/keepalive: sinyal berkala client ke server atau event frame.
+    {name = "Heartbeat / keepalive", pattern = "[Hh]eartbeat",
+     severity = "INFO", explanation = "Ada referensi Heartbeat. Bisa berupa event frame RunService atau sistem keepalive; periksa potongan kode."},
+    {name = "Heartbeat remote (hb)", pattern = "FireServer%s*%(%s*[\"']hb[\"']",
+     severity = "SEDANG", explanation = "Client mengirim marker 'hb' ke server melalui RemoteEvent. Ini kandidat heartbeat/keepalive; belum membuktikan adanya auto-kick."},
+    {name = "Keepalive remote (ping)", pattern = "FireServer%s*%(%s*[\"']ping[\"']",
+     severity = "SEDANG", explanation = "Client mengirim marker 'ping' ke server. Bisa menjadi heartbeat/keepalive atau pemeriksaan koneksi."},
+    {name = "Heartbeat frame event", pattern = "RunService%s*%.%s*Heartbeat%s*:%s*Connect",
+     severity = "INFO", explanation = "Script terhubung ke RunService.Heartbeat (event tiap frame). Ini bukan otomatis heartbeat jaringan ke server."},
+    {name = "Keepalive handshake (hello)", pattern = "FireServer%s*%(%s*[\"']hello[\"']",
+     severity = "INFO", explanation = "Client mengirim marker 'hello' ke server; dapat menjadi tahap awal handshake sebelum heartbeat."},
     {name = "Kata kunci AFK/session", pattern = "[Aa][Ff][Kk]",
      severity = "INFO", explanation = "Ada kata AFK; bisa terkait sistem idle."},
     {name = "Kata kunci session/playtime", pattern = "[Ss]ession[%w_]*[Tt]ime",
