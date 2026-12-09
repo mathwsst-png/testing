@@ -10,7 +10,7 @@
       - Pembacaan Source/decompile bergantung pada kemampuan executor.
 ]]
 
-local SCANNER_VERSION = "v1.2.0" -- Versi UI scanner.
+local SCANNER_VERSION = "v1.2.1" -- Versi UI scanner.
 local SCANNER_UPDATE_URL = "" -- Isi dengan URL RAW GitHub khusus file scanner, setelah URL dikonfirmasi.
 
 local Players = game:GetService("Players")
@@ -91,7 +91,8 @@ local PATTERNS = {
 local function excerpt(source, position)
     local startAt = math.max(1, position - 100)
     local endAt = math.min(#source, position + 180)
-    return source:sub(startAt, endAt):gsub("\r", " ")
+    local text = source:sub(startAt, endAt):gsub("\r", " ")
+    return text
 end
 
 local function analyzeSource(scriptObject, source, sourceType)
@@ -224,26 +225,48 @@ local function buildScanReport(readable, unreadable)
     return table.concat(lines, "\n")
 end
 
+-- Bersihkan teks agar aman disalin (karakter kontrol / byte non-UTF8 bisa membuat clipboard gagal).
+local function sanitizeText(text)
+    text = tostring(text)
+    text = text:gsub("%c", function(c)
+        if c == "\n" or c == "\t" then return c end
+        return " "
+    end)
+    if utf8 and utf8.len and not utf8.len(text) then
+        text = text:gsub("[\128-\255]", "?")
+    end
+    return text
+end
+
 local function copyTextToClipboard(report)
-    -- API clipboard berbeda antar executor; panggil dengan protected call.
-    local environments = {ENV, _G}
-    if type(getrenv) == "function" then
-        local ok, runtimeEnv = pcall(getrenv)
-        if ok and type(runtimeEnv) == "table" then
-            table.insert(environments, runtimeEnv)
+    report = sanitizeText(report)
+
+    -- Panggil langsung sebagai global (paling andal di executor).
+    local candidates = {
+        {"setclipboard", type(setclipboard) == "function" and setclipboard or nil},
+        {"toclipboard", type(toclipboard) == "function" and toclipboard or nil},
+        {"writeclipboard", type(writeclipboard) == "function" and writeclipboard or nil},
+        {"Clipboard.set", (type(Clipboard) == "table" and type(Clipboard.set) == "function") and Clipboard.set or nil},
+    }
+
+    for _, item in ipairs(candidates) do
+        local name, fn = item[1], item[2]
+        if fn then
+            local ok = pcall(fn, report)
+            if ok then return true, name end
         end
     end
 
-    local names = {"setclipboard", "toclipboard", "writeclipboard"}
-    for _, functionName in ipairs(names) do
-        for _, environment in ipairs(environments) do
-            local clipboardFunction = environment and environment[functionName]
-            if type(clipboardFunction) == "function" then
-                local ok = pcall(clipboardFunction, report)
-                if ok then return true, functionName end
+    -- Fallback: cari lewat environment.
+    for _, environment in ipairs({ENV, _G}) do
+        for _, name in ipairs({"setclipboard", "toclipboard", "writeclipboard"}) do
+            local fn = environment and environment[name]
+            if type(fn) == "function" and pcall(fn, report) then
+                return true, name
             end
         end
     end
+
     return false, "API clipboard tidak tersedia/ditolak executor"
 end
 
@@ -279,9 +302,9 @@ local function scan()
     Scanner.LastReport = report
     local copied, method = copyTextToClipboard(report)
     if copied then
-        addLog("HASIL SCAN OTOMATIS DISALIN ke clipboard (" .. method .. ").")
+        addLog("Perintah salin otomatis dijalankan via " .. method .. ". Coba paste untuk memastikan.")
     else
-        addLog("Gagal auto-copy: " .. method .. ". Executor perlu mendukung setclipboard/toclipboard.")
+        addLog("Gagal auto-copy: " .. method .. ". Tekan COPY LOG untuk salin manual.")
     end
 end
 
@@ -397,6 +420,33 @@ logText.TextWrapped = true
 logText.AutomaticSize = Enum.AutomaticSize.Y
 logText.Parent = logFrame
 
+-- Kotak laporan untuk salin manual jika clipboard executor tidak berfungsi.
+local reportBox = Instance.new("TextBox")
+reportBox.Name = "ReportBox"
+reportBox.Size = UDim2.new(1, -24, 1, -158)
+reportBox.Position = UDim2.fromOffset(12, 142)
+reportBox.BackgroundColor3 = Color3.fromRGB(11, 13, 16)
+reportBox.BorderSizePixel = 0
+reportBox.TextColor3 = Color3.fromRGB(205, 212, 222)
+reportBox.Font = Enum.Font.Code
+reportBox.TextSize = 11
+reportBox.TextXAlignment = Enum.TextXAlignment.Left
+reportBox.TextYAlignment = Enum.TextYAlignment.Top
+reportBox.TextWrapped = true
+reportBox.MultiLine = true
+reportBox.ClearTextOnFocus = false
+reportBox.TextEditable = false
+reportBox.Visible = false
+reportBox.ZIndex = 5
+reportBox.Parent = frame
+Instance.new("UICorner", reportBox).CornerRadius = UDim.new(0, 6)
+
+local function showReportBox(report)
+    reportBox.Text = sanitizeText(report)
+    reportBox.Visible = true
+    addLog("Salin manual: tekan lama di kotak laporan > Select All > Copy. Tekan COPY LOG lagi untuk menutup.")
+end
+
 local function refreshLog()
     logText.Text = table.concat(Scanner.Logs, "\n")
     task.defer(function()
@@ -414,16 +464,23 @@ table.insert(Scanner.Connections, scanButton.MouseButton1Click:Connect(function(
 end))
 
 table.insert(Scanner.Connections, copyButton.MouseButton1Click:Connect(function()
+    -- Klik kedua menutup kotak laporan manual.
+    if reportBox.Visible then
+        reportBox.Visible = false
+        return
+    end
+
     local report = Scanner.LastReport or buildScanReport(0, 0)
     local copied, method = copyTextToClipboard(report)
     if copied then
-        addLog("COPY BERHASIL: laporan disalin ke clipboard (" .. method .. ").")
-        status.Text = "Status: LOG TERSALIN | " .. SCANNER_VERSION
+        addLog("Perintah salin dijalankan via " .. method .. ". Coba paste untuk memastikan.")
+        status.Text = "Status: SALIN DIJALANKAN | " .. SCANNER_VERSION
         status.TextColor3 = Color3.fromRGB(120, 205, 150)
     else
-        addLog("COPY GAGAL: " .. method .. ". Delta mungkin tidak menyediakan API clipboard untuk script ini.")
+        addLog("COPY GAGAL: " .. method)
         status.Text = "Status: CLIPBOARD TIDAK DIDUKUNG | " .. SCANNER_VERSION
         status.TextColor3 = Color3.fromRGB(235, 165, 105)
+        showReportBox(report)
     end
 end))
 
@@ -460,6 +517,7 @@ end))
 table.insert(Scanner.Connections, clearButton.MouseButton1Click:Connect(function()
     Scanner.Logs = {}
     Scanner.Results = {}
+    reportBox.Visible = false
     addLog("Log dibersihkan.")
 end))
 
