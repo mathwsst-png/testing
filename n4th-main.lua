@@ -10,6 +10,8 @@
       - Pembacaan Source/decompile bergantung pada kemampuan executor.
 ]]
 
+local SCANNER_VERSION = "v1.1.0" -- Ubah nomor ini setiap kali file diperbarui.
+
 local Players = game:GetService("Players")
 local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer
@@ -193,7 +195,7 @@ end
 
 local function buildScanReport(readable, unreadable)
     local lines = {
-        "PASSIVE SCANNER - HASIL PEMINDAIAN",
+        "PASSIVE SCANNER " .. SCANNER_VERSION .. " - HASIL PEMINDAIAN",
         "Waktu: " .. os.date("%Y-%m-%d %H:%M:%S"),
         "Script terbaca: " .. tostring(readable),
         "Script tidak terbaca: " .. tostring(unreadable),
@@ -221,17 +223,29 @@ local function buildScanReport(readable, unreadable)
 end
 
 local function copyScanReport(report)
-    local clipboardFunctions = {"setclipboard", "toclipboard"}
-    for _, functionName in ipairs(clipboardFunctions) do
-        local clipboardFunction = ENV[functionName] or _G[functionName]
-        if type(clipboardFunction) == "function" then
-            local ok = pcall(clipboardFunction, report)
-            if ok then
-                return true, functionName
+    -- Executor berbeda-beda dalam menyediakan API clipboard.
+    local environments = {ENV, _G}
+    if type(getrenv) == "function" then
+        local ok, runtimeEnv = pcall(getrenv)
+        if ok and type(runtimeEnv) == "table" then
+            table.insert(environments, runtimeEnv)
+        end
+    end
+
+    local names = {"setclipboard", "toclipboard"}
+    for _, functionName in ipairs(names) do
+        for _, environment in ipairs(environments) do
+            local clipboardFunction = environment and environment[functionName]
+            if type(clipboardFunction) == "function" then
+                local ok, err = pcall(clipboardFunction, report)
+                if ok then
+                    return true, functionName
+                end
+                -- Coba API alternatif jika fungsi tersedia tetapi gagal.
             end
         end
     end
-    return false, "fungsi clipboard tidak tersedia di executor"
+    return false, "API clipboard tidak tersedia/ditolak executor (butuh setclipboard atau toclipboard)"
 end
 
 local function scan()
@@ -309,7 +323,7 @@ title.Size = UDim2.new(1, -24, 0, 42)
 title.Position = UDim2.fromOffset(12, 5)
 title.BackgroundTransparency = 1
 title.Font = Enum.Font.GothamBold
-title.Text = "SCANNER  /  CLIENT DIAGNOSTIC"
+title.Text = "SCANNER  /  CLIENT DIAGNOSTIC  " .. SCANNER_VERSION
 title.TextColor3 = Color3.fromRGB(240, 242, 245)
 title.TextSize = 16
 title.TextXAlignment = Enum.TextXAlignment.Left
@@ -320,7 +334,7 @@ subtitle.Size = UDim2.new(1, -24, 0, 25)
 subtitle.Position = UDim2.fromOffset(12, 43)
 subtitle.BackgroundTransparency = 1
 subtitle.Font = Enum.Font.Gotham
-subtitle.Text = "Deteksi indikasi Kick • Disconnect • Teleport • Interval"
+subtitle.Text = "AUTO-COPY REPORT  •  Kick / Disconnect / Teleport / Interval"
 subtitle.TextColor3 = Color3.fromRGB(155, 163, 175)
 subtitle.TextSize = 11
 subtitle.TextXAlignment = Enum.TextXAlignment.Left
@@ -350,7 +364,7 @@ status.Size = UDim2.new(1, -24, 0, 22)
 status.Position = UDim2.fromOffset(12, 114)
 status.BackgroundTransparency = 1
 status.Font = Enum.Font.Gotham
-status.Text = "Status: Siap"
+status.Text = "Status: Siap | " .. SCANNER_VERSION
 status.TextColor3 = Color3.fromRGB(120, 205, 150)
 status.TextSize = 11
 status.TextXAlignment = Enum.TextXAlignment.Left
@@ -388,7 +402,7 @@ local function refreshLog()
         logFrame.CanvasPosition = Vector2.new(0, math.max(0, logFrame.CanvasSize.Y.Offset))
     end)
     status.Text = Scanner.Running and "Status: Memindai..." or
-        ("Status: Selesai | Temuan: " .. #Scanner.Results)
+        ("Status: Selesai | Temuan: " .. #Scanner.Results .. " | " .. SCANNER_VERSION)
 end
 Scanner.RefreshLog = refreshLog
 
