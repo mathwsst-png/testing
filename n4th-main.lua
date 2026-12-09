@@ -1,16 +1,17 @@
 --[[
-    PASSIVE SCANNER
+    PASSIVE SCANNER v1.2.4
     Tujuan:
       - Memindai script/module yang terlihat dari sisi client.
-      - Mencari indikasi Kick, Disconnect, Teleport, dan pola interval.
-      - Menampilkan lokasi dan potongan kode yang cocok.
+      - Mencari indikasi Kick, Disconnect, Teleport, Shutdown, dan pola timer.
+      - Mencari KANDIDAT TIMER AUTO-KELUAR (Kick/Teleport + wait/delay/ambang waktu).
+      - Memeriksa nama Remote/Value/Attribute yang berbau kick/afk/session/timer.
     Catatan:
       - Tidak melakukan Kick, Teleport, Rejoin, atau mengubah game.
       - Client tidak dapat membaca ServerScriptService/server source.
       - Pembacaan Source/decompile bergantung pada kemampuan executor.
 ]]
 
-local SCANNER_VERSION = "v1.2.3" -- Versi UI scanner.
+local SCANNER_VERSION = "v1.2.4" -- Versi UI scanner.
 local SCANNER_UPDATE_URL = "https://raw.githubusercontent.com/mathwsst-png/testing/refs/heads/main/n4th-main.lua"
 
 local Players = game:GetService("Players")
@@ -32,6 +33,8 @@ local Scanner = {
 }
 ENV.__PassiveScanner = Scanner
 
+local SEVERITY_RANK = {TINGGI = 1, SEDANG = 2, RENDAH = 3, INFO = 4}
+
 local function addLog(message)
     local line = os.date("%H:%M:%S") .. "  " .. tostring(message)
     table.insert(Scanner.Logs, line)
@@ -49,6 +52,16 @@ local function safeFullName(obj)
         return obj:GetFullName()
     end)
     return ok and result or tostring(obj)
+end
+
+local function formatSeconds(n)
+    n = tonumber(n) or 0
+    if n >= 3600 then
+        return string.format("%gs (%.2g jam)", n, n / 3600)
+    elseif n >= 60 then
+        return string.format("%gs (%.3g menit)", n, n / 60)
+    end
+    return string.format("%gs", n)
 end
 
 local function getSource(scriptObject)
@@ -72,31 +85,103 @@ local function getSource(scriptObject)
 end
 
 local PATTERNS = {
-    {name = "Kick", pattern = "%.Kick%s*%(", severity = "TINGGI",
+    -- Perbaikan v1.2.4: pola lama "%.Kick" tidak menangkap player:Kick(...). Sekarang ":" dan "." sama-sama dicocokkan.
+    {name = "Kick", pattern = "[:%.]%s*Kick%s*%(", severity = "TINGGI",
      explanation = "Ada pemanggilan method Kick pada source."},
+    {name = "Kick by name", pattern = "[^:%.%w_][Kk]ick%w*%s*%(",
+     severity = "SEDANG", explanation = "Ada fungsi bernama kick (perlu verifikasi manual)."},
+    {name = "Shutdown", pattern = "[:%.]%s*Shutdown%s*%(",
+     severity = "TINGGI", explanation = "Ada pemanggilan Shutdown (menutup server/game)."},
     {name = "Teleport", pattern = "TeleportService%s*:%s*Teleport",
-     severity = "SEDANG", explanation = "Ada pemanggilan TeleportService:Teleport."},
+     severity = "SEDANG", explanation = "Ada pemanggilan TeleportService:Teleport*."},
     {name = "TeleportAsync", pattern = "TeleportAsync%s*%(",
      severity = "SEDANG", explanation = "Ada pemanggilan TeleportAsync."},
     {name = "Disconnect", pattern = "Disconnect%s*%(",
-     severity = "RENDAH", explanation = "Ada pemanggilan Disconnect; bisa juga hanya memutus koneksi event."},
+     severity = "RENDAH", explanation = "Ada pemanggilan Disconnect; biasanya hanya memutus koneksi event."},
     {name = "Error/disconnect UI", pattern = "ErrorMessageChanged",
      severity = "RENDAH", explanation = "Script memantau perubahan pesan error/disconnect."},
     {name = "WorldClosed", pattern = "WorldClosed",
      severity = "RENDAH", explanation = "Script merujuk event WorldClosed."},
-    {name = "Kick by name", pattern = "kick%s*%(",
-     severity = "SEDANG", explanation = "Ada teks pemanggilan bernama kick (perlu verifikasi manual)."},
+    {name = "Kata kunci AFK/session", pattern = "[Aa][Ff][Kk]",
+     severity = "INFO", explanation = "Ada kata AFK; bisa terkait sistem idle."},
+    {name = "Kata kunci session/playtime", pattern = "[Ss]ession[%w_]*[Tt]ime",
+     severity = "INFO", explanation = "Ada penghitung durasi sesi."},
+}
+
+local KICKLIKE = {
+    ["Kick"] = true, ["Kick by name"] = true, ["Shutdown"] = true,
+    ["Teleport"] = true, ["TeleportAsync"] = true,
 }
 
 local function excerpt(source, position)
     local startAt = math.max(1, position - 100)
     local endAt = math.min(#source, position + 180)
-    local text = source:sub(startAt, endAt):gsub("\r", " ")
+    local text = source:sub(startAt, endAt):gsub("[\r\n]+", " ")
     return text
+end
+
+-- Cari petunjuk timer di sekitar pemanggilan Kick/Teleport/Shutdown.
+local TIMER_KEYWORDS = {
+    {"AFK", "AFK"}, {"[Ii]dle", "idle"}, {"[Ss]ession", "session"},
+    {"[Pp]lay[Tt]ime", "playtime"}, {"[Tt]ime[Ll]imit", "timelimit"},
+    {"[Mm]ax[Tt]ime", "maxtime"}, {"[Ii]nactiv", "inactive"},
+    {"[Ll]ifetime", "lifetime"}, {"[Cc]ountdown", "countdown"},
+    {"[Aa]uto[Kk]ick", "autokick"},
+}
+
+local function findTimerHints(source, position)
+    local window = source:sub(math.max(1, position - 1500), math.min(#source, position + 200))
+    local hints, seen = {}, {}
+    local hasNumeric, hasTime, hasKeyword = false, false, false
+    local function add(text)
+        if not seen[text] then
+            seen[text] = true
+            table.insert(hints, text)
+        end
+    end
+
+    for _, pat in ipairs({"wait%s*%(%s*([%d%.]+)", "[Dd]elay%s*%(%s*([%d%.]+)"}) do
+        for number in window:gmatch(pat) do
+            local n = tonumber(number)
+            if n and n >= 10 then
+                add("wait/delay " .. formatSeconds(n))
+                hasNumeric = true
+            end
+        end
+    end
+    for op, number in window:gmatch("([<>]=?)%s*([%d%.]+)") do
+        local n = tonumber(number)
+        if n and n >= 60 then
+            add("ambang " .. op .. " " .. formatSeconds(n))
+            hasNumeric = true
+        end
+    end
+    for a, b in window:gmatch("(%d+)%s*%*%s*(%d+)") do
+        local n = tonumber(a) * tonumber(b)
+        if n >= 60 then
+            add("hitungan " .. a .. "*" .. b .. " = " .. formatSeconds(n))
+            hasNumeric = true
+        end
+    end
+    if window:find("tick%s*%(") or window:find("os%.time") or window:find("os%.clock")
+        or window:find("DistributedGameTime") or window:find("GetServerTimeNow") then
+        add("memakai fungsi waktu (tick/os.time/dll)")
+        hasTime = true
+    end
+    for _, kw in ipairs(TIMER_KEYWORDS) do
+        if window:find(kw[1]) then
+            add("kata kunci: " .. kw[2])
+            hasKeyword = true
+        end
+    end
+
+    local severity = (hasNumeric or hasKeyword) and "TINGGI" or (hasTime and "SEDANG" or nil)
+    return hints, severity
 end
 
 local function analyzeSource(scriptObject, source, sourceType)
     local found = {}
+    local hasKickLike = false
     for _, item in ipairs(PATTERNS) do
         local startAt = 1
         while true do
@@ -109,21 +194,55 @@ local function analyzeSource(scriptObject, source, sourceType)
                 excerpt = excerpt(source, s),
                 position = s,
             })
+            if KICKLIKE[item.name] then hasKickLike = true end
             startAt = e + 1
         end
     end
 
+    -- Hubungkan Kick/Teleport/Shutdown dengan petunjuk timer di sekitarnya.
+    local candidateAdded = false
+    local extra = {}
+    for _, hit in ipairs(found) do
+        if KICKLIKE[hit.name] then
+            local hints, severity = findTimerHints(source, hit.position)
+            if severity then
+                candidateAdded = true
+                table.insert(extra, {
+                    name = "KANDIDAT TIMER AUTO-KELUAR",
+                    severity = severity,
+                    explanation = "Pemanggilan " .. hit.name .. " berdekatan dengan penanda waktu. Kemungkinan sistem keluar otomatis.",
+                    excerpt = "Petunjuk: " .. table.concat(hints, "; ") .. " || Kode: " .. hit.excerpt,
+                    position = hit.position,
+                })
+            end
+        end
+    end
+    for _, hit in ipairs(extra) do table.insert(found, hit) end
+
     -- Cari indikasi loop/timer. Ini bukan bukti bahwa loop menjalankan Kick.
     local hasLoop = source:find("while%s+true") or source:find("while%s+[%w_%.]+%s+do")
-    local waits = {}
-    for number in source:gmatch("task%.wait%s*%(%s*([%d%.]+)") do
-        table.insert(waits, tonumber(number))
+    local waits, longWaits = {}, {}
+    for _, pat in ipairs({"task%.wait%s*%(%s*([%d%.]+)", "wait%s*%(%s*([%d%.]+)", "task%.delay%s*%(%s*([%d%.]+)"}) do
+        for number in source:gmatch(pat) do
+            local n = tonumber(number)
+            if n then
+                table.insert(waits, n)
+                if n >= 60 then table.insert(longWaits, n) end
+            end
+        end
     end
-    for number in source:gmatch("wait%s*%(%s*([%d%.]+)") do
-        table.insert(waits, tonumber(number))
-    end
-    for number in source:gmatch("task%.delay%s*%(%s*([%d%.]+)") do
-        table.insert(waits, tonumber(number))
+
+    if hasKickLike and not candidateAdded and #longWaits > 0 then
+        table.sort(longWaits)
+        local shown = {}
+        for _, n in ipairs(longWaits) do table.insert(shown, formatSeconds(n)) end
+        table.insert(found, {
+            name = "Kick/Teleport + wait panjang (script sama)",
+            severity = "SEDANG",
+            explanation = "Script punya Kick/Teleport dan juga wait/delay >= 60 detik, tetapi tidak berdekatan. Perlu dicek manual.",
+            excerpt = "Nilai wait panjang: " .. table.concat(shown, ", "),
+            position = 0,
+        })
     end
 
     if hasLoop and #waits > 0 then
@@ -133,16 +252,17 @@ local function analyzeSource(scriptObject, source, sourceType)
         end
         local values = {}
         for n in pairs(unique) do table.insert(values, n) end
-        table.sort(values)
+        table.sort(values, function(a, b) return tonumber(a) < tonumber(b) end)
         table.insert(found, {
             name = "Pola loop + timer",
             severity = "INFO",
-            explanation = "Ditemukan loop dan nilai delay/wait. Perlu dilihat apakah jalurnya terhubung ke Kick/Teleport.",
-            excerpt = "Nilai delay/wait yang tertulis: " .. table.concat(values, ", ") .. " detik",
+            explanation = "Ditemukan loop dan nilai delay/wait.",
+            excerpt = "wait/delay: " .. table.concat(values, ", ") .. " detik",
             position = 0,
         })
     end
 
+    local counts = {}
     for _, hit in ipairs(found) do
         table.insert(Scanner.Results, {
             script = safeFullName(scriptObject),
@@ -150,8 +270,96 @@ local function analyzeSource(scriptObject, source, sourceType)
             sourceType = sourceType,
             hit = hit,
         })
-        addLog("[" .. hit.severity .. "] " .. hit.name .. " | " .. safeFullName(scriptObject))
+        -- Hanya temuan penting yang dicatat satu per satu di log.
+        if hit.severity == "TINGGI" or hit.severity == "SEDANG" then
+            addLog("[" .. hit.severity .. "] " .. hit.name .. " | " .. safeFullName(scriptObject))
+        else
+            counts[hit.name] = (counts[hit.name] or 0) + 1
+        end
     end
+end
+
+-- Pemeriksaan nama instance (server script tidak terlihat, tetapi Remote/Value/Attribute sering terlihat).
+local NAME_KEYS = {
+    {"autokick", "TINGGI"}, {"kick", "SEDANG"}, {"afk", "SEDANG"}, {"idle", "SEDANG"},
+    {"session", "SEDANG"}, {"rejoin", "SEDANG"}, {"shutdown", "SEDANG"}, {"autoexit", "SEDANG"},
+    {"timelimit", "SEDANG"}, {"serverlife", "SEDANG"}, {"timeleft", "INFO"}, {"countdown", "INFO"},
+    {"playtime", "INFO"}, {"maxtime", "INFO"}, {"timer", "INFO"},
+}
+
+local function matchNameKey(text)
+    text = tostring(text):lower()
+    for _, item in ipairs(NAME_KEYS) do
+        if text:find(item[1], 1, true) then
+            return item[1], item[2]
+        end
+    end
+    return nil
+end
+
+local function scanInstances()
+    local roots = {}
+    for _, name in ipairs({"ReplicatedStorage", "ReplicatedFirst", "Workspace"}) do
+        local ok, svc = pcall(function() return game:GetService(name) end)
+        if ok and svc then table.insert(roots, svc) end
+    end
+    if LocalPlayer then table.insert(roots, LocalPlayer) end
+
+    local count, checked = 0, 0
+    local function report(obj, key, severity, what)
+        count = count + 1
+        local info = obj.ClassName
+        if obj:IsA("ValueBase") then
+            local okV, v = pcall(function() return obj.Value end)
+            if okV then info = info .. " = " .. tostring(v) end
+        end
+        table.insert(Scanner.Results, {
+            script = safeFullName(obj),
+            class = obj.ClassName,
+            sourceType = "instance",
+            hit = {
+                name = "Nama mencurigakan (" .. key .. ")",
+                severity = severity,
+                explanation = what,
+                excerpt = info,
+                position = 0,
+            },
+        })
+        if severity ~= "INFO" then
+            addLog("[" .. severity .. "] Nama '" .. key .. "' | " .. safeFullName(obj))
+        end
+    end
+
+    for _, root in ipairs(roots) do
+        local list = {}
+        pcall(function() list = root:GetDescendants() end)
+        for _, obj in ipairs(list) do
+            checked = checked + 1
+            if checked % 400 == 0 then task.wait() end
+            if not Scanner.Running then return count end
+            local isInteresting = obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction")
+                or obj:IsA("BindableEvent") or obj:IsA("BindableFunction")
+                or obj:IsA("ValueBase") or obj:IsA("Configuration")
+            if isInteresting then
+                local key, severity = matchNameKey(obj.Name)
+                if key then
+                    report(obj, key, severity, "Nama instance berkaitan dengan sistem kick/timer. Dilihat dari nama saja, belum tentu terbukti.")
+                end
+            end
+            if isInteresting or obj:IsA("Folder") or obj:IsA("ModuleScript") then
+                local okA, attrs = pcall(function() return obj:GetAttributes() end)
+                if okA and type(attrs) == "table" then
+                    for attrName, attrValue in pairs(attrs) do
+                        local key, severity = matchNameKey(attrName)
+                        if key then
+                            report(obj, key, severity, "Attribute '" .. tostring(attrName) .. "' = " .. tostring(attrValue))
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return count
 end
 
 local function getRoots()
@@ -175,10 +383,20 @@ local function getRoots()
     return roots
 end
 
--- Lewati UI bawaan Roblox (DevConsole dll) agar laporan tidak penuh noise.
+-- Lewati script bawaan Roblox (DevConsole, PlayerModule, dll) agar laporan tidak penuh noise.
+local INTERNAL_SEGMENTS = {"PlayerModule", "RbxCharacterSounds", "PlayerScriptsLoader", "BubbleChat"}
+
 local function isRobloxInternal(obj)
     local ok, name = pcall(function() return obj:GetFullName() end)
-    return ok and type(name) == "string" and name:find("CoreGui.RobloxGui", 1, true) == 1
+    if not ok or type(name) ~= "string" then return false end
+    if name:find("CoreGui.RobloxGui", 1, true) == 1 then return true end
+    local padded = "." .. name .. "."
+    for _, segment in ipairs(INTERNAL_SEGMENTS) do
+        if padded:find("." .. segment .. ".", 1, true) then
+            return true
+        end
+    end
+    return false
 end
 
 local function collectScripts()
@@ -194,7 +412,7 @@ local function collectScripts()
             end
         end
         if root:IsA("LocalScript") or root:IsA("ModuleScript") then
-            if not seen[root] then
+            if not seen[root] and not isRobloxInternal(root) then
                 seen[root] = true
                 table.insert(found, root)
             end
@@ -203,27 +421,74 @@ local function collectScripts()
     return found
 end
 
+local function trim(text, limit)
+    text = tostring(text)
+    if #text > limit then
+        return text:sub(1, limit) .. "..."
+    end
+    return text
+end
+
 local function buildScanReport(readable, unreadable)
+    -- Urutkan: TINGGI -> SEDANG -> RENDAH -> INFO.
+    table.sort(Scanner.Results, function(a, b)
+        local ra, rb = SEVERITY_RANK[a.hit.severity] or 9, SEVERITY_RANK[b.hit.severity] or 9
+        if ra ~= rb then return ra < rb end
+        if a.script ~= b.script then return a.script < b.script end
+        return (a.hit.position or 0) < (b.hit.position or 0)
+    end)
+
+    local totals = {TINGGI = 0, SEDANG = 0, RENDAH = 0, INFO = 0}
+    for _, result in ipairs(Scanner.Results) do
+        totals[result.hit.severity] = (totals[result.hit.severity] or 0) + 1
+    end
+
     local lines = {
         "PASSIVE SCANNER " .. SCANNER_VERSION .. " - HASIL PEMINDAIAN",
         "Waktu: " .. os.date("%Y-%m-%d %H:%M:%S"),
-        "Script terbaca: " .. tostring(readable),
-        "Script tidak terbaca: " .. tostring(unreadable),
-        "Jumlah temuan: " .. tostring(#Scanner.Results),
+        "Script terbaca: " .. tostring(readable) .. " | tidak terbaca: " .. tostring(unreadable),
+        string.format("Temuan: %d  (TINGGI %d | SEDANG %d | RENDAH %d | INFO %d)",
+            #Scanner.Results, totals.TINGGI, totals.SEDANG, totals.RENDAH, totals.INFO),
         string.rep("=", 55),
     }
 
     if #Scanner.Results == 0 then
         table.insert(lines, "Tidak ada pola yang cocok pada source yang berhasil dibaca.")
-    else
-        for index, result in ipairs(Scanner.Results) do
+    end
+
+    -- Bagian 1: TINGGI dan SEDANG, lengkap dengan potongan kode.
+    local condensed, condensedOrder = {}, {}
+    local index = 0
+    for _, result in ipairs(Scanner.Results) do
+        local sev = result.hit.severity
+        if sev == "TINGGI" or sev == "SEDANG" then
+            index = index + 1
             table.insert(lines, "")
-            table.insert(lines, string.format("[%d] [%s] %s", index, result.hit.severity, result.hit.name))
-            table.insert(lines, "Script: " .. result.script)
-            table.insert(lines, "Class: " .. tostring(result.class))
-            table.insert(lines, "Source: " .. tostring(result.sourceType))
+            table.insert(lines, string.format("[%d] [%s] %s", index, sev, result.hit.name))
+            table.insert(lines, "Script: " .. result.script .. " (" .. tostring(result.class) .. ", " .. tostring(result.sourceType) .. ")")
             table.insert(lines, "Keterangan: " .. result.hit.explanation)
-            table.insert(lines, "Potongan: " .. result.hit.excerpt)
+            table.insert(lines, "Potongan: " .. trim(result.hit.excerpt, 420))
+        else
+            -- Bagian 2: RENDAH/INFO diringkas satu baris per script + jenis temuan.
+            local key = sev .. "|" .. result.script .. "|" .. result.hit.name
+            if not condensed[key] then
+                condensed[key] = {severity = sev, script = result.script, name = result.hit.name,
+                    count = 0, note = result.hit.name == "Pola loop + timer" and result.hit.excerpt or nil}
+                table.insert(condensedOrder, key)
+            end
+            condensed[key].count = condensed[key].count + 1
+        end
+    end
+
+    if #condensedOrder > 0 then
+        table.insert(lines, "")
+        table.insert(lines, string.rep("-", 55))
+        table.insert(lines, "RINGKASAN TEMUAN RENDAH/INFO (tanpa potongan kode)")
+        for _, key in ipairs(condensedOrder) do
+            local c = condensed[key]
+            local line = string.format("[%s] %dx %s | %s", c.severity, c.count, c.name, c.script)
+            if c.note then line = line .. " | " .. trim(c.note, 100) end
+            table.insert(lines, line)
         end
     end
 
@@ -283,7 +548,7 @@ local function scan()
     Scanner.Results = {}
     addLog("Mulai pemindaian script yang terlihat dari client...")
     local scripts = collectScripts()
-    addLog("Objek script ditemukan: " .. #scripts)
+    addLog("Objek script ditemukan: " .. #scripts .. " (PlayerModule & script bawaan dilewati)")
 
     local readable, unreadable = 0, 0
     for index, scriptObject in ipairs(scripts) do
@@ -296,6 +561,12 @@ local function scan()
             unreadable = unreadable + 1
         end
         if index % 30 == 0 then task.wait() end
+    end
+
+    if Scanner.Running then
+        addLog("Memeriksa nama Remote/Value/Attribute yang berbau kick/timer...")
+        local instanceHits = scanInstances()
+        addLog("Temuan dari nama instance: " .. tostring(instanceHits))
     end
 
     Scanner.Running = false
@@ -364,7 +635,7 @@ subtitle.Size = UDim2.new(1, -24, 0, 25)
 subtitle.Position = UDim2.fromOffset(12, 43)
 subtitle.BackgroundTransparency = 1
 subtitle.Font = Enum.Font.Gotham
-subtitle.Text = "AUTO-COPY REPORT  •  Kick / Disconnect / Teleport / Interval"
+subtitle.Text = "AUTO-COPY REPORT  •  Kick / Teleport / Timer auto-keluar"
 subtitle.TextColor3 = Color3.fromRGB(155, 163, 175)
 subtitle.TextSize = 11
 subtitle.TextXAlignment = Enum.TextXAlignment.Left
@@ -559,11 +830,19 @@ table.insert(Scanner.Connections, closeButton.MouseButton1Click:Connect(function
 end))
 
 -- Pantau sinyal error client sebagai informasi tambahan, bukan penyebabnya.
+-- v1.2.4: catat juga waktu sesi server saat pesan muncul, supaya interval auto-keluar bisa diketahui.
 pcall(function()
     local GuiService = game:GetService("GuiService")
     table.insert(Scanner.Connections, GuiService.ErrorMessageChanged:Connect(function(message)
         if message and message ~= "" then
-            addLog("Sinyal error/disconnect client terdeteksi: " .. tostring(message))
+            local okT, serverTime = pcall(function() return workspace.DistributedGameTime end)
+            local timeText = okT and formatSeconds(serverTime) or "tidak diketahui"
+            local line = "Sinyal error/disconnect client: " .. tostring(message) .. " | waktu sesi server: " .. timeText
+            addLog(line)
+            if type(writefile) == "function" then
+                pcall(writefile, "PassiveScanner_lastdisconnect.txt",
+                    os.date("%Y-%m-%d %H:%M:%S") .. "  " .. sanitizeText(line))
+            end
         end
     end))
 end)
