@@ -10,7 +10,7 @@
       - Pembacaan Source/decompile bergantung pada kemampuan executor.
 ]]
 
-local SCANNER_VERSION = "v1.2.1" -- Versi UI scanner.
+local SCANNER_VERSION = "v1.2.2" -- Versi UI scanner.
 local SCANNER_UPDATE_URL = "" -- Isi dengan URL RAW GitHub khusus file scanner, setelah URL dikonfirmasi.
 
 local Players = game:GetService("Players")
@@ -175,13 +175,20 @@ local function getRoots()
     return roots
 end
 
+-- Lewati UI bawaan Roblox (DevConsole dll) agar laporan tidak penuh noise.
+local function isRobloxInternal(obj)
+    local ok, name = pcall(function() return obj:GetFullName() end)
+    return ok and name:sub(1, 16) == "CoreGui.RobloxGui"
+end
+
 local function collectScripts()
     local found, seen = {}, {}
     for _, root in ipairs(getRoots()) do
         local descendants = {}
         pcall(function() descendants = root:GetDescendants() end)
         for _, obj in ipairs(descendants) do
-            if (obj:IsA("LocalScript") or obj:IsA("ModuleScript")) and not seen[obj] then
+            if (obj:IsA("LocalScript") or obj:IsA("ModuleScript")) and not seen[obj]
+                and not isRobloxInternal(obj) then
                 seen[obj] = true
                 table.insert(found, obj)
             end
@@ -435,7 +442,7 @@ reportBox.TextYAlignment = Enum.TextYAlignment.Top
 reportBox.TextWrapped = true
 reportBox.MultiLine = true
 reportBox.ClearTextOnFocus = false
-reportBox.TextEditable = false
+reportBox.TextEditable = true -- agar teks bisa diblok/disalin manual
 reportBox.Visible = false
 reportBox.ZIndex = 5
 reportBox.Parent = frame
@@ -472,15 +479,16 @@ table.insert(Scanner.Connections, copyButton.MouseButton1Click:Connect(function(
 
     local report = Scanner.LastReport or buildScanReport(0, 0)
     local copied, method = copyTextToClipboard(report)
+    -- Selalu tampilkan kotak laporan: executor bisa melapor sukses padahal clipboard tidak terisi.
+    showReportBox(report)
     if copied then
-        addLog("Perintah salin dijalankan via " .. method .. ". Coba paste untuk memastikan.")
+        addLog("Perintah salin dijalankan via " .. method .. ". Jika paste kosong, salin manual dari kotak laporan.")
         status.Text = "Status: SALIN DIJALANKAN | " .. SCANNER_VERSION
         status.TextColor3 = Color3.fromRGB(120, 205, 150)
     else
         addLog("COPY GAGAL: " .. method)
         status.Text = "Status: CLIPBOARD TIDAK DIDUKUNG | " .. SCANNER_VERSION
         status.TextColor3 = Color3.fromRGB(235, 165, 105)
-        showReportBox(report)
     end
 end))
 
