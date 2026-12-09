@@ -10,8 +10,8 @@
       - Pembacaan Source/decompile bergantung pada kemampuan executor.
 ]]
 
-local SCANNER_VERSION = "v1.2.2" -- Versi UI scanner.
-local SCANNER_UPDATE_URL = "" -- Isi dengan URL RAW GitHub khusus file scanner, setelah URL dikonfirmasi.
+local SCANNER_VERSION = "v1.2.3" -- Versi UI scanner.
+local SCANNER_UPDATE_URL = "https://raw.githubusercontent.com/mathwsst-png/testing/refs/heads/main/n4th-main.lua"
 
 local Players = game:GetService("Players")
 local CoreGui = game:GetService("CoreGui")
@@ -178,7 +178,7 @@ end
 -- Lewati UI bawaan Roblox (DevConsole dll) agar laporan tidak penuh noise.
 local function isRobloxInternal(obj)
     local ok, name = pcall(function() return obj:GetFullName() end)
-    return ok and name:sub(1, 16) == "CoreGui.RobloxGui"
+    return ok and type(name) == "string" and name:find("CoreGui.RobloxGui", 1, true) == 1
 end
 
 local function collectScripts()
@@ -448,8 +448,24 @@ reportBox.ZIndex = 5
 reportBox.Parent = frame
 Instance.new("UICorner", reportBox).CornerRadius = UDim.new(0, 6)
 
+local BOX_LIMIT = 15000 -- TextBox Roblox bisa gagal menampilkan teks yang terlalu panjang.
+
+local function saveReportFile(report)
+    if type(writefile) == "function" then
+        local ok = pcall(writefile, "PassiveScanner_report.txt", report)
+        if ok then
+            addLog("Laporan lengkap juga disimpan ke file workspace executor: PassiveScanner_report.txt")
+        end
+    end
+end
+
 local function showReportBox(report)
-    reportBox.Text = sanitizeText(report)
+    report = sanitizeText(report)
+    saveReportFile(report)
+    if #report > BOX_LIMIT then
+        report = report:sub(1, BOX_LIMIT) .. "\n\n[... dipotong, laporan lengkap ada di file PassiveScanner_report.txt jika executor mendukung writefile ...]"
+    end
+    reportBox.Text = report
     reportBox.Visible = true
     addLog("Salin manual: tekan lama di kotak laporan > Select All > Copy. Tekan COPY LOG lagi untuk menutup.")
 end
@@ -497,29 +513,38 @@ table.insert(Scanner.Connections, updateButton.MouseButton1Click:Connect(functio
         addLog("Refresh dibatalkan: scanner sedang memindai.")
         return
     end
-    if SCANNER_UPDATE_URL == "" then
-        addLog("URL update belum diatur. Isi SCANNER_UPDATE_URL dengan URL RAW GitHub khusus file scanner.")
-        status.Text = "Status: URL UPDATE BELUM DIATUR | " .. SCANNER_VERSION
-        status.TextColor3 = Color3.fromRGB(235, 165, 105)
-        return
-    end
     addLog("Memeriksa versi terbaru dari GitHub...")
-    local ok, source = pcall(function() return game:HttpGet(SCANNER_UPDATE_URL) end)
+    -- Parameter waktu menghindari cache CDN GitHub.
+    local ok, source = pcall(function()
+        return game:HttpGet(SCANNER_UPDATE_URL .. "?t=" .. os.time())
+    end)
     if not ok or type(source) ~= "string" or #source == 0 then
         addLog("Gagal mengambil file dari GitHub. Periksa URL RAW dan koneksi.")
         return
     end
     local version = source:match('SCANNER_VERSION%s*=%s*["\']([^"\']+)["\']')
-    if version then
-        addLog("Versi GitHub: " .. version .. " | Versi aktif: " .. SCANNER_VERSION)
-        if version == SCANNER_VERSION then
-            addLog("Scanner sudah menggunakan versi terbaru.")
-        else
-            addLog("Versi baru tersedia. Jalankan ulang loadstring dari URL RAW untuk memuat pembaruan dengan aman.")
-        end
-    else
-        addLog("File berhasil diambil, tetapi nomor versi tidak ditemukan.")
+    if not version then
+        addLog("File berhasil diambil, tetapi nomor versi tidak ditemukan. Update dibatalkan.")
+        return
     end
+    addLog("Versi GitHub: " .. version .. " | Versi aktif: " .. SCANNER_VERSION)
+    if version == SCANNER_VERSION then
+        addLog("Scanner sudah menggunakan versi terbaru.")
+        return
+    end
+
+    -- Versi berbeda: kompilasi dulu, baru ganti scanner yang sedang berjalan.
+    local loader = type(loadstring) == "function" and loadstring or load
+    local fn, compileError = loader(source)
+    if not fn then
+        addLog("Update dibatalkan, file baru gagal dikompilasi: " .. tostring(compileError))
+        return
+    end
+    addLog("Memuat versi " .. version .. "...")
+    task.defer(function()
+        Scanner.Cleanup()
+        task.spawn(fn)
+    end)
 end))
 
 table.insert(Scanner.Connections, clearButton.MouseButton1Click:Connect(function()
