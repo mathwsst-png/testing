@@ -10,7 +10,8 @@
       - Pembacaan Source/decompile bergantung pada kemampuan executor.
 ]]
 
-local SCANNER_VERSION = "v1.1.0" -- Ubah nomor ini setiap kali file diperbarui.
+local SCANNER_VERSION = "v1.2.0" -- Versi UI scanner.
+local SCANNER_UPDATE_URL = "" -- Isi dengan URL RAW GitHub khusus file scanner, setelah URL dikonfirmasi.
 
 local Players = game:GetService("Players")
 local CoreGui = game:GetService("CoreGui")
@@ -27,6 +28,7 @@ local Scanner = {
     Connections = {},
     Gui = nil,
     Results = {},
+    LastReport = nil,
 }
 ENV.__PassiveScanner = Scanner
 
@@ -222,8 +224,8 @@ local function buildScanReport(readable, unreadable)
     return table.concat(lines, "\n")
 end
 
-local function copyScanReport(report)
-    -- Executor berbeda-beda dalam menyediakan API clipboard.
+local function copyTextToClipboard(report)
+    -- API clipboard berbeda antar executor; panggil dengan protected call.
     local environments = {ENV, _G}
     if type(getrenv) == "function" then
         local ok, runtimeEnv = pcall(getrenv)
@@ -232,20 +234,17 @@ local function copyScanReport(report)
         end
     end
 
-    local names = {"setclipboard", "toclipboard"}
+    local names = {"setclipboard", "toclipboard", "writeclipboard"}
     for _, functionName in ipairs(names) do
         for _, environment in ipairs(environments) do
             local clipboardFunction = environment and environment[functionName]
             if type(clipboardFunction) == "function" then
-                local ok, err = pcall(clipboardFunction, report)
-                if ok then
-                    return true, functionName
-                end
-                -- Coba API alternatif jika fungsi tersedia tetapi gagal.
+                local ok = pcall(clipboardFunction, report)
+                if ok then return true, functionName end
             end
         end
     end
-    return false, "API clipboard tidak tersedia/ditolak executor (butuh setclipboard atau toclipboard)"
+    return false, "API clipboard tidak tersedia/ditolak executor"
 end
 
 local function scan()
@@ -277,7 +276,8 @@ local function scan()
     end
 
     local report = buildScanReport(readable, unreadable)
-    local copied, method = copyScanReport(report)
+    Scanner.LastReport = report
+    local copied, method = copyTextToClipboard(report)
     if copied then
         addLog("HASIL SCAN OTOMATIS DISALIN ke clipboard (" .. method .. ").")
     else
@@ -356,7 +356,9 @@ local function makeButton(text, x, width)
 end
 
 local scanButton = makeButton("MULAI SCAN", 12, 112)
-local clearButton = makeButton("CLEAR LOG", 132, 100)
+local copyButton = makeButton("COPY LOG", 132, 96)
+local updateButton = makeButton("REFRESH", 236, 92)
+local clearButton = makeButton("CLEAR LOG", 336, 96)
 local closeButton = makeButton("TUTUP", 480, 68)
 
 local status = Instance.new("TextLabel")
@@ -409,6 +411,50 @@ Scanner.RefreshLog = refreshLog
 table.insert(Scanner.Connections, scanButton.MouseButton1Click:Connect(function()
     if Scanner.Running then return end
     task.spawn(scan)
+end))
+
+table.insert(Scanner.Connections, copyButton.MouseButton1Click:Connect(function()
+    local report = Scanner.LastReport or buildScanReport(0, 0)
+    local copied, method = copyTextToClipboard(report)
+    if copied then
+        addLog("COPY BERHASIL: laporan disalin ke clipboard (" .. method .. ").")
+        status.Text = "Status: LOG TERSALIN | " .. SCANNER_VERSION
+        status.TextColor3 = Color3.fromRGB(120, 205, 150)
+    else
+        addLog("COPY GAGAL: " .. method .. ". Delta mungkin tidak menyediakan API clipboard untuk script ini.")
+        status.Text = "Status: CLIPBOARD TIDAK DIDUKUNG | " .. SCANNER_VERSION
+        status.TextColor3 = Color3.fromRGB(235, 165, 105)
+    end
+end))
+
+table.insert(Scanner.Connections, updateButton.MouseButton1Click:Connect(function()
+    if Scanner.Running then
+        addLog("Refresh dibatalkan: scanner sedang memindai.")
+        return
+    end
+    if SCANNER_UPDATE_URL == "" then
+        addLog("URL update belum diatur. Isi SCANNER_UPDATE_URL dengan URL RAW GitHub khusus file scanner.")
+        status.Text = "Status: URL UPDATE BELUM DIATUR | " .. SCANNER_VERSION
+        status.TextColor3 = Color3.fromRGB(235, 165, 105)
+        return
+    end
+    addLog("Memeriksa versi terbaru dari GitHub...")
+    local ok, source = pcall(function() return game:HttpGet(SCANNER_UPDATE_URL) end)
+    if not ok or type(source) ~= "string" or #source == 0 then
+        addLog("Gagal mengambil file dari GitHub. Periksa URL RAW dan koneksi.")
+        return
+    end
+    local version = source:match('SCANNER_VERSION%s*=%s*["\']([^"\']+)["\']')
+    if version then
+        addLog("Versi GitHub: " .. version .. " | Versi aktif: " .. SCANNER_VERSION)
+        if version == SCANNER_VERSION then
+            addLog("Scanner sudah menggunakan versi terbaru.")
+        else
+            addLog("Versi baru tersedia. Jalankan ulang loadstring dari URL RAW untuk memuat pembaruan dengan aman.")
+        end
+    else
+        addLog("File berhasil diambil, tetapi nomor versi tidak ditemukan.")
+    end
 end))
 
 table.insert(Scanner.Connections, clearButton.MouseButton1Click:Connect(function()
