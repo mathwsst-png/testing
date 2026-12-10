@@ -618,6 +618,7 @@ local Watch = {
     DiscTime = nil,
     DiscSess = nil,
     DiscSrv = nil,
+    DiscKind = nil,
     Prev = nil,
 }
 Scanner.Watch = Watch
@@ -721,10 +722,24 @@ local function record(category, text, importance)
     end
     if category ~= "HB" then Watch.Dirty = true end
     -- Tandai momen pertama terputus, agar durasi sesi tidak ikut bertambah selama dialog error dibiarkan terbuka.
-    if not Watch.DiscTime and (category == "DISCONNECT" or (category == "PEMAIN" and entry.text:find("LocalPlayer", 1, true) == 1)) then
-        Watch.DiscTime = os.time()
-        Watch.DiscSess = entry.t
-        Watch.DiscSrv = entry.srv
+    local discKind
+    if category == "DISCONNECT" then
+        discKind = "DISCONNECT"
+    elseif category == "PEMAIN" and entry.text:find("LocalPlayer", 1, true) == 1 then
+        discKind = "KELUAR"
+    elseif category == "TELEPORT" and entry.text:find("OnTeleport", 1, true) == 1
+        and not entry.text:find("Failed", 1, true) then
+        discKind = "TELEPORT"
+    end
+    if discKind then
+        if not Watch.DiscTime then
+            Watch.DiscTime = os.time()
+            Watch.DiscSess = entry.t
+            Watch.DiscSrv = entry.srv
+            Watch.DiscKind = discKind
+        elseif Watch.DiscKind == "KELUAR" and discKind ~= "KELUAR" then
+            Watch.DiscKind = discKind -- jenis yang lebih spesifik menggantikan "keluar" umum
+        end
     end
     if importance >= 2 then
         task.defer(function() Watch.Flush(category, true) end)
@@ -759,6 +774,8 @@ function Scanner.BuildWatchReport(reason)
         add("    mulai: " .. prev.startText .. " | terakhir tercatat: " .. prev.lastText)
         add("    durasi tercatat: " .. fmtClock(prev.duration) .. " | akhir: " .. prev.endText)
         add("    umur server saat berakhir/terakhir tercatat: " .. tostring(prev.srv) .. " detik")
+        add("    PlaceId: " .. tostring(prev.place) .. " -> " .. tostring(game.PlaceId) ..
+            (tostring(prev.place) ~= tostring(game.PlaceId) and "  (BERBEDA: kamu dipindah ke place lain)" or "  (place sama)"))
         add("    JobId sama dengan sesi ini: " .. (prev.job == tostring(game.JobId)
             and "YA (server sama)" or "TIDAK (server berbeda)"))
         add("    PlaceVersion: " .. tostring(prev.ver) .. " -> " .. tostring(game.PlaceVersion) ..
@@ -797,6 +814,7 @@ function Scanner.BuildWatchReport(reason)
     add("CARA BACA: bandingkan '+' (umur sesi) dan 'srv' (umur server) pada baris DISCONNECT.")
     add("- '+' selalu sama di tiap kejadian -> timer per pemain. 'srv' selalu sama -> restart server terjadwal.")
     add("- Banyak pemain keluar bersamaan, atau JobId berubah + PlaceVersion naik -> server ditutup/update, bukan kick.")
+    add("- Baris TELEPORT/PEMAIN 'LocalPlayer dihapus' = kamu dipindah/dikeluarkan server; bandingkan '+' dan 'srv' antar kejadian.")
     add("- Remote/teks dengan kata kick/restart/sisa waktu sebelum keluar -> game memberi peringatan lebih dulu.")
     return table.concat(lines, "\n")
 end
@@ -805,14 +823,15 @@ function Watch.SaveFile(report)
     if type(writefile) ~= "function" then return end
     report = report or Scanner.BuildWatchReport("simpan otomatis")
     local srv = serverNow()
-    local meta = string.format("WATCHMETA|start=%d|last=%d|job=%s|ver=%s|place=%s|srv0=%s|srv=%s|end=%s|disc=%s|discsess=%s|discsrv=%s",
+    local meta = string.format("WATCHMETA|start=%d|last=%d|job=%s|ver=%s|place=%s|srv0=%s|srv=%s|end=%s|disc=%s|discsess=%s|discsrv=%s|disckind=%s",
         Watch.StartTime, os.time(), tostring(game.JobId), tostring(game.PlaceVersion), tostring(game.PlaceId),
         tostring(Watch.SrvStart and math.floor(Watch.SrvStart) or "?"),
         tostring(srv and math.floor(srv) or "?"),
         Watch.EndedManual and "manual" or "tidak",
         tostring(Watch.DiscTime or "-"),
         tostring(Watch.DiscSess and math.floor(Watch.DiscSess) or "-"),
-        tostring(Watch.DiscSrv and math.floor(Watch.DiscSrv) or "-"))
+        tostring(Watch.DiscSrv and math.floor(Watch.DiscSrv) or "-"),
+        tostring(Watch.DiscKind or "-"))
     pcall(writefile, WATCH_FILE, meta .. "\n" .. sanitizeText(report))
 end
 
@@ -874,7 +893,13 @@ local function loadPrevious()
     local srvText = info.srv or "?"
     if discTime then
         duration = tonumber(info.discsess) or math.max(0, discTime - startT)
-        endText = "TERPUTUS pada " .. os.date("%Y-%m-%d %H:%M:%S", discTime) .. " (sesi berjalan " .. fmtClock(duration) .. ")"
+        local label = "KELUAR dari server"
+        if info.disckind == "TELEPORT" then
+            label = "DIPINDAHKAN via teleport"
+        elseif info.disckind == "DISCONNECT" then
+            label = "TERPUTUS/di-kick (ada dialog error)"
+        end
+        endText = label .. " pada " .. os.date("%Y-%m-%d %H:%M:%S", discTime) .. " (sesi berjalan " .. fmtClock(duration) .. ")"
         srvText = info.discsrv or srvText
         lastT = discTime
     end
@@ -884,6 +909,7 @@ local function loadPrevious()
         duration = duration,
         endText = endText,
         job = info.job or "?",
+        place = info.place or "?",
         ver = info.ver or "?",
         srv = srvText,
         important = important,
@@ -1200,6 +1226,13 @@ function Scanner.StartWatch()
         record("MULAI", "Ada catatan sesi sebelumnya (durasi " .. fmtClock(Watch.Prev.duration) ..
             ", " .. Watch.Prev.endText .. "); lihat bagian SESI SEBELUMNYA di laporan", 1)
     end
+    -- Data yang dibawa dari place sebelumnya lewat teleport (kadang berisi alasan/asal perpindahan).
+    pcall(function()
+        local data = game:GetService("TeleportService"):GetLocalPlayerTeleportData()
+        if data ~= nil then
+            record("MULAI", "TeleportData dari place sebelumnya: " .. trim(describe(data), 300), 1)
+        end
+    end)
     hookRobloxEvents()
     task.spawn(function() pcall(hookSweep, token) end)
     task.spawn(function() pcall(textLoop, token) end)
