@@ -1,8 +1,8 @@
 --[[
-    PASSIVE SCANNER v1.2.6
+    PASSIVE SCANNER v1.3.0
     Tujuan:
       - Memindai script/module yang terlihat dari sisi client.
-      - Mencari indikasi Kick, Disconnect, Teleport, Shutdown, heartbeat/keepalive, dan pola timer.
+      - Mencari indikasi Kick, Disconnect, Teleport, Shutdown, dan pola timer.
       - Mencari KANDIDAT TIMER AUTO-KELUAR (Kick/Teleport + wait/delay/ambang waktu).
       - Memeriksa nama Remote/Value/Attribute yang berbau kick/afk/session/timer.
     Catatan:
@@ -11,7 +11,8 @@
       - Pembacaan Source/decompile bergantung pada kemampuan executor.
 ]]
 
-local SCANNER_VERSION = "v1.2.6" -- Versi UI scanner.
+local SCANNER_VERSION = "v1.3.0" -- Versi UI scanner.
+local AUTO_START_WATCH = true -- true: mode WATCH langsung aktif saat script dijalankan (ubah ke false untuk menyalakan manual).
 local SCANNER_UPDATE_URL = "https://raw.githubusercontent.com/mathwsst-png/testing/refs/heads/main/n4th-main.lua"
 
 local Players = game:GetService("Players")
@@ -102,17 +103,6 @@ local PATTERNS = {
      severity = "RENDAH", explanation = "Script memantau perubahan pesan error/disconnect."},
     {name = "WorldClosed", pattern = "WorldClosed",
      severity = "RENDAH", explanation = "Script merujuk event WorldClosed."},
-    -- Deteksi heartbeat/keepalive: sinyal berkala client ke server atau event frame.
-    {name = "Heartbeat / keepalive", pattern = "[Hh]eartbeat",
-     severity = "INFO", explanation = "Ada referensi Heartbeat. Bisa berupa event frame RunService atau sistem keepalive; periksa potongan kode."},
-    {name = "Heartbeat remote (hb)", pattern = "FireServer%s*%(%s*[\"']hb[\"']",
-     severity = "SEDANG", explanation = "Client mengirim marker 'hb' ke server melalui RemoteEvent. Ini kandidat heartbeat/keepalive; belum membuktikan adanya auto-kick."},
-    {name = "Keepalive remote (ping)", pattern = "FireServer%s*%(%s*[\"']ping[\"']",
-     severity = "SEDANG", explanation = "Client mengirim marker 'ping' ke server. Bisa menjadi heartbeat/keepalive atau pemeriksaan koneksi."},
-    {name = "Heartbeat frame event", pattern = "RunService%s*%.%s*Heartbeat%s*:%s*Connect",
-     severity = "INFO", explanation = "Script terhubung ke RunService.Heartbeat (event tiap frame). Ini bukan otomatis heartbeat jaringan ke server."},
-    {name = "Keepalive handshake (hello)", pattern = "FireServer%s*%(%s*[\"']hello[\"']",
-     severity = "INFO", explanation = "Client mengirim marker 'hello' ke server; dapat menjadi tahap awal handshake sebelum heartbeat."},
     {name = "Kata kunci AFK/session", pattern = "[Aa][Ff][Kk]",
      severity = "INFO", explanation = "Ada kata AFK; bisa terkait sistem idle."},
     {name = "Kata kunci session/playtime", pattern = "[Ss]ession[%w_]*[Tt]ime",
@@ -597,6 +587,644 @@ local function scan()
     end
 end
 
+-- ====================== MODE WATCH (pasif) ======================
+-- Hanya MENGAMATI: event Remote dari server, perubahan Value/Attribute, teks di layar,
+-- pesan error/disconnect, teleport, dan pemain keluar. Tidak mengirim apa pun ke server.
+-- Hasil otomatis disalin ke clipboard saat ada kejadian penting (disconnect, teleport, dll),
+-- berkala tiap 60 detik jika ada catatan baru, dan saat WATCH dihentikan.
+local WATCH_FILE = "PassiveScanner_watch.txt"
+local WATCH_PREV_FILE = "PassiveScanner_watch_prev.txt"
+local MAX_ENTRIES = 1200
+local MAX_IMPORTANT = 300
+
+local Watch = {
+    Active = false,
+    Token = 0,
+    Entries = {},
+    Important = {},
+    Connections = {},
+    Limiters = {},
+    Counts = {},
+    Hooked = {},
+    HookedAttr = {},
+    LastText = {},
+    RecentLeaves = {},
+    Start = 0,
+    StartTime = 0,
+    SrvStart = nil,
+    Dirty = false,
+    LastCopy = 0,
+    EndedManual = false,
+    DiscTime = nil,
+    DiscSess = nil,
+    DiscSrv = nil,
+    Prev = nil,
+}
+Scanner.Watch = Watch
+
+local function fmtClock(sec)
+    sec = math.max(0, math.floor(tonumber(sec) or 0))
+    return string.format("%d:%02d:%02d", math.floor(sec / 3600), math.floor((sec % 3600) / 60), sec % 60)
+end
+
+local function serverNow()
+    local ok, t = pcall(function() return workspace.DistributedGameTime end)
+    if ok and type(t) == "number" then return t end
+    return nil
+end
+
+-- Pembatas frekuensi: tampilkan maxFirst kejadian pertama, sesudahnya paling cepat tiap 'interval' detik.
+local function allow(key, maxFirst, interval)
+    local now = os.clock()
+    local state = Watch.Limiters[key]
+    if not state then
+        Watch.Limiters[key] = {n = 1, last = now, skipped = 0}
+        return true, 0
+    end
+    state.n = state.n + 1
+    if state.n <= maxFirst or (now - state.last) >= interval then
+        local skipped = state.skipped
+        state.skipped = 0
+        state.last = now
+        return true, skipped
+    end
+    state.skipped = state.skipped + 1
+    return false, 0
+end
+
+local function skipNote(skipped)
+    if skipped and skipped > 0 then
+        return " [+" .. skipped .. " kejadian serupa diabaikan]"
+    end
+    return ""
+end
+
+local WARN_WORDS = {
+    "kick", "afk", "restart", "shutdown", "server akan", "server will", "sisa waktu",
+    "time left", "timeleft", "minutes left", "menit", "expire", "dikeluarkan", "disconnect",
+    "rejoin", "waktu habis", "time's up", "times up", "peringatan", "inactiv", "maintenance",
+    "server closing", "session", "sesi",
+}
+
+local function containsWarn(text)
+    if type(text) ~= "string" then return false end
+    local lower = text:lower()
+    for _, word in ipairs(WARN_WORDS) do
+        if lower:find(word, 1, true) then return true, word end
+    end
+    return false
+end
+
+local function describe(v, depth)
+    depth = depth or 0
+    local tv = typeof(v)
+    if tv == "string" then
+        local clean = v:gsub("%c", " ")
+        return '"' .. trim(clean, 100) .. '"'
+    elseif tv == "number" or tv == "boolean" or tv == "nil" then
+        return tostring(v)
+    elseif tv == "Instance" then
+        return safeFullName(v)
+    elseif tv == "table" then
+        if depth >= 2 then return "{...}" end
+        local parts, n = {}, 0
+        for k, val in pairs(v) do
+            n = n + 1
+            if n > 6 then
+                table.insert(parts, "...")
+                break
+            end
+            table.insert(parts, tostring(k) .. "=" .. describe(val, depth + 1))
+        end
+        return "{" .. table.concat(parts, ", ") .. "}"
+    end
+    return trim(tostring(v), 60)
+end
+
+-- importance: 0 = biasa, 1 = penting (masuk ringkasan + log UI), 2 = kritis (juga memicu auto-salin).
+local function record(category, text, importance)
+    if not Watch.Active then return end
+    importance = importance or 0
+    local entry = {
+        t = os.clock() - Watch.Start,
+        srv = serverNow(),
+        category = category,
+        text = tostring(text),
+        important = importance >= 1,
+    }
+    table.insert(Watch.Entries, entry)
+    if #Watch.Entries > MAX_ENTRIES then table.remove(Watch.Entries, 1) end
+    if entry.important then
+        table.insert(Watch.Important, entry)
+        if #Watch.Important > MAX_IMPORTANT then table.remove(Watch.Important, 1) end
+        addLog("[WATCH] " .. category .. ": " .. trim(entry.text, 140))
+    end
+    if category ~= "HB" then Watch.Dirty = true end
+    -- Tandai momen pertama terputus, agar durasi sesi tidak ikut bertambah selama dialog error dibiarkan terbuka.
+    if not Watch.DiscTime and (category == "DISCONNECT" or (category == "PEMAIN" and entry.text:find("LocalPlayer", 1, true) == 1)) then
+        Watch.DiscTime = os.time()
+        Watch.DiscSess = entry.t
+        Watch.DiscSrv = entry.srv
+    end
+    if importance >= 2 then
+        task.defer(function() Watch.Flush(category, true) end)
+    end
+end
+
+local function formatEntry(e)
+    local srv = e.srv and (" srv " .. fmtClock(e.srv)) or ""
+    return string.format("[+%s%s] %s%s: %s", fmtClock(e.t), srv, e.important and "!! " or "", e.category, e.text)
+end
+
+-- ---------- laporan ----------
+function Scanner.BuildWatchReport(reason)
+    local lines = {}
+    local function add(text) table.insert(lines, text) end
+    local srv = serverNow()
+
+    add("PASSIVE SCANNER " .. SCANNER_VERSION .. " - LAPORAN WATCH")
+    add("Dibuat: " .. os.date("%Y-%m-%d %H:%M:%S") .. " | pemicu: " .. tostring(reason) ..
+        " | status: " .. (Watch.Active and "AKTIF" or "BERHENTI"))
+    add("Durasi pantau: " .. fmtClock(os.clock() - Watch.Start) ..
+        " | umur server sekarang: " .. (srv and fmtClock(srv) or "?") ..
+        " | saat mulai pantau: " .. (Watch.SrvStart and fmtClock(Watch.SrvStart) or "?"))
+    add("PlaceId: " .. tostring(game.PlaceId) .. " | PlaceVersion: " .. tostring(game.PlaceVersion))
+    add("JobId: " .. tostring(game.JobId))
+    add(string.rep("=", 55))
+
+    local prev = Watch.Prev
+    if prev then
+        add("")
+        add("SESI SEBELUMNYA (dari file " .. WATCH_FILE .. ")")
+        add("    mulai: " .. prev.startText .. " | terakhir tercatat: " .. prev.lastText)
+        add("    durasi tercatat: " .. fmtClock(prev.duration) .. " | akhir: " .. prev.endText)
+        add("    umur server saat berakhir/terakhir tercatat: " .. tostring(prev.srv) .. " detik")
+        add("    JobId sama dengan sesi ini: " .. (prev.job == tostring(game.JobId)
+            and "YA (server sama)" or "TIDAK (server berbeda)"))
+        add("    PlaceVersion: " .. tostring(prev.ver) .. " -> " .. tostring(game.PlaceVersion) ..
+            (tostring(prev.ver) ~= tostring(game.PlaceVersion) and "  (game di-update di antara dua sesi)" or ""))
+        if #prev.important > 0 then
+            add("    Peristiwa penting terakhir sesi lalu:")
+            for _, line in ipairs(prev.important) do add("      " .. line) end
+        end
+    end
+
+    add("")
+    add("PERISTIWA PENTING (" .. #Watch.Important .. ")")
+    if #Watch.Important == 0 then add("  (belum ada)") end
+    for _, e in ipairs(Watch.Important) do add("  " .. formatEntry(e)) end
+
+    local top = {}
+    for name, count in pairs(Watch.Counts) do
+        if count >= 5 then table.insert(top, {name, count}) end
+    end
+    table.sort(top, function(a, b) return a[2] > b[2] end)
+    if #top > 0 then
+        add("")
+        add("REMOTE PALING SERING DARI SERVER")
+        for i = 1, math.min(#top, 12) do
+            add("  " .. top[i][2] .. "x  " .. top[i][1])
+        end
+    end
+
+    add("")
+    local total = #Watch.Entries
+    local first = math.max(1, total - 249)
+    add("LINIMASA (" .. (total - first + 1) .. " dari " .. total .. " catatan)")
+    for i = first, total do add("  " .. formatEntry(Watch.Entries[i])) end
+
+    add("")
+    add("CARA BACA: bandingkan '+' (umur sesi) dan 'srv' (umur server) pada baris DISCONNECT.")
+    add("- '+' selalu sama di tiap kejadian -> timer per pemain. 'srv' selalu sama -> restart server terjadwal.")
+    add("- Banyak pemain keluar bersamaan, atau JobId berubah + PlaceVersion naik -> server ditutup/update, bukan kick.")
+    add("- Remote/teks dengan kata kick/restart/sisa waktu sebelum keluar -> game memberi peringatan lebih dulu.")
+    return table.concat(lines, "\n")
+end
+
+function Watch.SaveFile(report)
+    if type(writefile) ~= "function" then return end
+    report = report or Scanner.BuildWatchReport("simpan otomatis")
+    local srv = serverNow()
+    local meta = string.format("WATCHMETA|start=%d|last=%d|job=%s|ver=%s|place=%s|srv0=%s|srv=%s|end=%s|disc=%s|discsess=%s|discsrv=%s",
+        Watch.StartTime, os.time(), tostring(game.JobId), tostring(game.PlaceVersion), tostring(game.PlaceId),
+        tostring(Watch.SrvStart and math.floor(Watch.SrvStart) or "?"),
+        tostring(srv and math.floor(srv) or "?"),
+        Watch.EndedManual and "manual" or "tidak",
+        tostring(Watch.DiscTime or "-"),
+        tostring(Watch.DiscSess and math.floor(Watch.DiscSess) or "-"),
+        tostring(Watch.DiscSrv and math.floor(Watch.DiscSrv) or "-"))
+    pcall(writefile, WATCH_FILE, meta .. "\n" .. sanitizeText(report))
+end
+
+function Watch.Flush(reason, force)
+    local now = os.clock()
+    if not force and (now - Watch.LastCopy) < 2 then return end
+    Watch.LastCopy = now
+    local report = Scanner.BuildWatchReport(reason)
+    Watch.SaveFile(report)
+    local copied, method = copyTextToClipboard(report)
+    Watch.Dirty = false
+    if copied then
+        addLog("[WATCH] Auto-salin ke clipboard (" .. tostring(reason) .. ") via " .. tostring(method) ..
+            " | " .. #report .. " karakter")
+    else
+        addLog("[WATCH] Auto-salin GAGAL: " .. tostring(method) .. ". Laporan tetap ada di file " .. WATCH_FILE)
+    end
+end
+
+function Scanner.GetCombinedReport()
+    local parts = {}
+    if Watch.Start > 0 then
+        table.insert(parts, Scanner.BuildWatchReport("COPY LOG"))
+    end
+    table.insert(parts, Scanner.LastReport or buildScanReport(0, 0))
+    return table.concat(parts, "\n\n" .. string.rep("=", 55) .. "\n\n")
+end
+
+-- ---------- sesi sebelumnya ----------
+local function loadPrevious()
+    Watch.Prev = nil
+    if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
+    local okE, exists = pcall(isfile, WATCH_FILE)
+    if not okE or not exists then return end
+    local okR, content = pcall(readfile, WATCH_FILE)
+    if not okR or type(content) ~= "string" or #content == 0 then return end
+    if type(writefile) == "function" then pcall(writefile, WATCH_PREV_FILE, content) end
+
+    local metaLine = content:match("^WATCHMETA|([^\r\n]*)")
+    if not metaLine then return end
+    local info = {}
+    for k, v in metaLine:gmatch("(%w+)=([^|]*)") do info[k] = v end
+    local startT, lastT = tonumber(info.start) or 0, tonumber(info.last) or 0
+
+    local important, seen = {}, {}
+    for line in content:gmatch("[^\r\n]+") do
+        local entry = line:match("^  (%[%+.*)$")
+        if entry and entry:find("!! ", 1, true) and not seen[entry] then
+            seen[entry] = true
+            table.insert(important, entry)
+        end
+    end
+    while #important > 12 do table.remove(important, 1) end
+
+    local discTime = tonumber(info.disc)
+    local duration = math.max(0, lastT - startT)
+    local endText = info["end"] == "manual" and "dihentikan manual"
+        or "TANPA STOP manual (kemungkinan terputus/keluar/kick)"
+    local srvText = info.srv or "?"
+    if discTime then
+        duration = tonumber(info.discsess) or math.max(0, discTime - startT)
+        endText = "TERPUTUS pada " .. os.date("%Y-%m-%d %H:%M:%S", discTime) .. " (sesi berjalan " .. fmtClock(duration) .. ")"
+        srvText = info.discsrv or srvText
+        lastT = discTime
+    end
+    Watch.Prev = {
+        startText = os.date("%Y-%m-%d %H:%M:%S", startT),
+        lastText = os.date("%Y-%m-%d %H:%M:%S", lastT),
+        duration = duration,
+        endText = endText,
+        job = info.job or "?",
+        ver = info.ver or "?",
+        srv = srvText,
+        important = important,
+    }
+end
+
+-- ---------- pengamat ----------
+local function hookRemote(remote)
+    if Watch.Hooked[remote] then return end
+    Watch.Hooked[remote] = true
+    local name = safeFullName(remote)
+    local ok, conn = pcall(function()
+        return remote.OnClientEvent:Connect(function(...)
+            if not Watch.Active then return end
+            local n = select("#", ...)
+            local args = {...}
+            local parts = {}
+            for i = 1, math.min(n, 5) do parts[i] = describe(args[i]) end
+            if n > 5 then table.insert(parts, "+" .. (n - 5) .. " argumen lagi") end
+            local text = table.concat(parts, ", ")
+            Watch.Counts[name] = (Watch.Counts[name] or 0) + 1
+            local hot = containsWarn(text) or containsWarn(remote.Name)
+            local pass, skipped
+            if hot then
+                pass, skipped = allow("remote!" .. name, 40, 5)
+            else
+                pass, skipped = allow("remote:" .. name, 3, 30)
+            end
+            if pass then
+                record("REMOTE", name .. "(" .. trim(text, 220) .. ")" .. skipNote(skipped), hot and 1 or 0)
+            end
+        end)
+    end)
+    if ok and conn then table.insert(Watch.Connections, conn) end
+end
+
+local function hookValue(obj)
+    if Watch.Hooked[obj] then return end
+    Watch.Hooked[obj] = true
+    local name = safeFullName(obj)
+    local timerLike = matchNameKey(obj.Name) ~= nil
+    if timerLike then
+        local okV, v = pcall(function() return obj.Value end)
+        if okV and allow("snapshot", 25, 1e9) then
+            record("SNAPSHOT", name .. " = " .. describe(v), 1)
+        end
+    end
+    local ok, conn = pcall(function()
+        return obj.Changed:Connect(function(value)
+            if not Watch.Active then return end
+            local pass, skipped
+            if timerLike then
+                pass, skipped = allow("value:" .. name, 5, 30)
+            else
+                pass, skipped = allow("value:" .. name, 3, 60)
+            end
+            if pass then
+                record("VALUE", name .. " = " .. trim(describe(value), 120) .. skipNote(skipped), timerLike and 1 or 0)
+            end
+        end)
+    end)
+    if ok and conn then table.insert(Watch.Connections, conn) end
+end
+
+local function hookAttrs(obj)
+    if Watch.HookedAttr[obj] then return end
+    Watch.HookedAttr[obj] = true
+    local name = safeFullName(obj)
+    pcall(function()
+        for attr, value in pairs(obj:GetAttributes()) do
+            if matchNameKey(attr) and allow("snapshot", 25, 1e9) then
+                record("SNAPSHOT", name .. "." .. tostring(attr) .. " = " .. describe(value), 1)
+            end
+        end
+    end)
+    local ok, conn = pcall(function()
+        return obj.AttributeChanged:Connect(function(attr)
+            if not Watch.Active then return end
+            local timerLike = matchNameKey(attr) ~= nil
+            local pass, skipped = allow("attr:" .. name .. "." .. tostring(attr),
+                timerLike and 5 or 3, timerLike and 30 or 60)
+            if pass then
+                record("ATTR", name .. "." .. tostring(attr) .. " = " ..
+                    trim(describe(obj:GetAttribute(attr)), 120) .. skipNote(skipped), timerLike and 1 or 0)
+            end
+        end)
+    end)
+    if ok and conn then table.insert(Watch.Connections, conn) end
+end
+
+local function hookInstance(obj, allValues)
+    if obj:IsA("RemoteEvent") then
+        hookRemote(obj)
+    elseif obj:IsA("ValueBase") then
+        if allValues or matchNameKey(obj.Name) then hookValue(obj) end
+    end
+end
+
+local function hookSweep(token)
+    local function service(name)
+        local ok, svc = pcall(function() return game:GetService(name) end)
+        return ok and svc or nil
+    end
+    local function alive() return Watch.Active and Watch.Token == token end
+
+    local deepRoots = {service("ReplicatedStorage"), service("ReplicatedFirst"), LocalPlayer}
+    for _, root in ipairs(deepRoots) do
+        if root then
+            hookAttrs(root)
+            pcall(function()
+                table.insert(Watch.Connections, root.DescendantAdded:Connect(function(obj)
+                    if Watch.Active then pcall(hookInstance, obj, true) end
+                end))
+            end)
+            local list = {}
+            pcall(function() list = root:GetDescendants() end)
+            for i, obj in ipairs(list) do
+                if not alive() then return end
+                pcall(hookInstance, obj, true)
+                if i <= 400 then pcall(hookAttrs, obj) end
+                if i % 300 == 0 then task.wait() end
+            end
+        end
+    end
+
+    local ws = service("Workspace")
+    if ws then
+        hookAttrs(ws)
+        local list = {}
+        pcall(function() list = ws:GetDescendants() end)
+        for i, obj in ipairs(list) do
+            if not alive() then return end
+            pcall(hookInstance, obj, false)
+            if i % 500 == 0 then task.wait() end
+        end
+    end
+    for _, name in ipairs({"Lighting", "Players"}) do
+        local svc = service(name)
+        if svc then hookAttrs(svc) end
+    end
+    if alive() then
+        record("MULAI", "Pengait selesai: " .. #Watch.Connections .. " koneksi aktif", 0)
+    end
+end
+
+local function checkText(obj, text)
+    if Watch.LastText[obj] == text then return end
+    Watch.LastText[obj] = text
+    local warn = containsWarn(text)
+    local clock = text:find("%d+:%d%d") ~= nil
+    if not (warn or clock) then return end
+    local name = safeFullName(obj)
+    local pass, skipped = allow("text:" .. name, warn and 8 or 3, warn and 30 or 60)
+    if pass then
+        local clean = text:gsub("%c", " ")
+        record("LAYAR", name .. ' -> "' .. trim(clean, 160) .. '"' .. skipNote(skipped), warn and 1 or 0)
+    end
+end
+
+local function textLoop(token)
+    while Watch.Active and Watch.Token == token do
+        local playerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if playerGui then
+            local list = {}
+            pcall(function() list = playerGui:GetDescendants() end)
+            for i, obj in ipairs(list) do
+                if not (Watch.Active and Watch.Token == token) then return end
+                if obj:IsA("TextLabel") or obj:IsA("TextButton") then
+                    local okV, visible = pcall(function() return obj.Visible end)
+                    if okV and visible and not (Scanner.Gui and obj:IsDescendantOf(Scanner.Gui)) then
+                        local okT, text = pcall(function() return obj.Text end)
+                        if okT and type(text) == "string" and #text > 0 and #text <= 200 then
+                            pcall(checkText, obj, text)
+                        end
+                    end
+                end
+                if i % 300 == 0 then task.wait() end
+            end
+        end
+        task.wait(3)
+    end
+end
+
+local function pingText()
+    local ok, v = pcall(function()
+        return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValueString()
+    end)
+    return ok and tostring(v) or "?"
+end
+
+local function readPromptTexts()
+    local texts = {}
+    pcall(function()
+        local prompt = CoreGui:FindFirstChild("RobloxPromptGui")
+        local overlay = prompt and prompt:FindFirstChild("promptOverlay")
+        if overlay then
+            for _, obj in ipairs(overlay:GetDescendants()) do
+                if obj:IsA("TextLabel") and obj.Text ~= "" then table.insert(texts, obj.Text) end
+            end
+        end
+    end)
+    return table.concat(texts, " | ")
+end
+
+local function hookRobloxEvents()
+    local GuiService = game:GetService("GuiService")
+
+    pcall(function()
+        table.insert(Watch.Connections, GuiService.ErrorMessageChanged:Connect(function(message)
+            if not Watch.Active or not message or message == "" then return end
+            record("DISCONNECT", "Pesan error client: " .. trim(tostring(message), 300), 2)
+            task.spawn(function()
+                task.wait(0.5)
+                local prompt = readPromptTexts()
+                local codeText = ""
+                pcall(function() codeText = tostring(GuiService:GetErrorCode()) end)
+                if prompt ~= "" or codeText ~= "" then
+                    record("DISCONNECT", "Dialog: " .. trim(prompt, 300) .. " | ErrorCode(enum): " .. codeText, 2)
+                end
+            end)
+        end))
+    end)
+
+    pcall(function()
+        table.insert(Watch.Connections, LocalPlayer.Idled:Connect(function(seconds)
+            if allow("idled", 5, 60) then
+                record("IDLED", "Roblox menganggap pemain idle " .. formatSeconds(seconds) ..
+                    " (idle kick bawaan sekitar 20 menit)", 1)
+            end
+        end))
+    end)
+
+    pcall(function()
+        table.insert(Watch.Connections, LocalPlayer.OnTeleport:Connect(function(state, placeId)
+            record("TELEPORT", "OnTeleport state=" .. tostring(state) .. " placeId=" .. tostring(placeId), 2)
+        end))
+    end)
+    pcall(function()
+        local TeleportService = game:GetService("TeleportService")
+        table.insert(Watch.Connections, TeleportService.TeleportInitFailed:Connect(function(player, result, message)
+            record("TELEPORT", "TeleportInitFailed " .. tostring(result) .. " " .. trim(tostring(message), 150), 2)
+        end))
+    end)
+
+    pcall(function()
+        table.insert(Watch.Connections, Players.PlayerRemoving:Connect(function(player)
+            local now = os.clock()
+            table.insert(Watch.RecentLeaves, now)
+            local fresh = {}
+            for _, t in ipairs(Watch.RecentLeaves) do
+                if now - t <= 5 then table.insert(fresh, t) end
+            end
+            Watch.RecentLeaves = fresh
+            if player == LocalPlayer then
+                record("PEMAIN", "LocalPlayer dihapus dari Players (kamu keluar dari server)", 2)
+                return
+            end
+            local pass, skipped = allow("leave", 15, 10)
+            if pass then
+                record("PEMAIN", player.Name .. " keluar | sisa " .. math.max(0, #Players:GetPlayers() - 1) ..
+                    skipNote(skipped), 0)
+            end
+            if #fresh >= 3 and allow("massleave", 3, 60) then
+                record("PEMAIN", #fresh .. " pemain keluar dalam 5 detik: indikasi server ditutup/restart", 2)
+            end
+        end))
+    end)
+end
+
+local function heartbeatLoop(token)
+    local lastSave, lastCopy, ticks = os.clock(), os.clock(), 0
+    while Watch.Active and Watch.Token == token do
+        task.wait(1)
+        if not (Watch.Active and Watch.Token == token) then return end
+        ticks = ticks + 1
+        local now = os.clock()
+        if ticks % 60 == 0 then
+            record("HB", "sesi " .. fmtClock(now - Watch.Start) .. " | pemain " .. #Players:GetPlayers() ..
+                " | ping " .. pingText(), 0)
+        end
+        if now - lastSave >= 20 then
+            lastSave = now
+            Watch.SaveFile()
+        end
+        if now - lastCopy >= 60 then
+            lastCopy = now
+            if Watch.Dirty then Watch.Flush("berkala", false) end
+        end
+        if Scanner.RefreshStatus then pcall(Scanner.RefreshStatus) end
+    end
+end
+
+function Scanner.StartWatch()
+    if Watch.Active then return end
+    Watch.Token = Watch.Token + 1
+    local token = Watch.Token
+    Watch.Entries, Watch.Important, Watch.Connections = {}, {}, {}
+    Watch.Limiters, Watch.Counts, Watch.Hooked, Watch.HookedAttr = {}, {}, {}, {}
+    Watch.LastText = setmetatable({}, {__mode = "k"})
+    Watch.RecentLeaves = {}
+    Watch.EndedManual = false
+    Watch.DiscTime, Watch.DiscSess, Watch.DiscSrv = nil, nil, nil
+    Watch.Dirty = false
+    Watch.LastCopy = 0
+    Watch.Start = os.clock()
+    Watch.StartTime = os.time()
+    Watch.SrvStart = serverNow()
+    pcall(loadPrevious)
+    Watch.Active = true
+
+    record("MULAI", "Watch dimulai | JobId=" .. tostring(game.JobId) .. " PlaceVersion=" ..
+        tostring(game.PlaceVersion) .. " pemain=" .. #Players:GetPlayers(), 0)
+    if Watch.Prev then
+        record("MULAI", "Ada catatan sesi sebelumnya (durasi " .. fmtClock(Watch.Prev.duration) ..
+            ", " .. Watch.Prev.endText .. "); lihat bagian SESI SEBELUMNYA di laporan", 1)
+    end
+    hookRobloxEvents()
+    task.spawn(function() pcall(hookSweep, token) end)
+    task.spawn(function() pcall(textLoop, token) end)
+    task.spawn(function() pcall(heartbeatLoop, token) end)
+    Watch.SaveFile()
+    if Scanner.OnWatchState then pcall(Scanner.OnWatchState, true) end
+    addLog("WATCH aktif. Hasil otomatis disalin ke clipboard saat ada disconnect/teleport, berkala tiap 60 dtk, dan saat dihentikan.")
+end
+
+function Scanner.StopWatch(reason)
+    if not Watch.Active then return end
+    record("BERHENTI", tostring(reason or "dihentikan manual"), 0)
+    Watch.EndedManual = true
+    Watch.Flush("watch dihentikan", true)
+    Watch.Active = false
+    Watch.Token = Watch.Token + 1
+    for _, conn in ipairs(Watch.Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    Watch.Connections = {}
+    if Scanner.OnWatchState then pcall(Scanner.OnWatchState, false) end
+    addLog("WATCH dihentikan.")
+end
+
+
 -- UI minimal: satu halaman SCANNER saja.
 local gui = Instance.new("ScreenGui")
 gui.Name = "PassiveScannerUI"
@@ -667,12 +1295,13 @@ local function makeButton(text, x, width)
     return b
 end
 
-local scanButton = makeButton("MULAI SCAN", 12, 100)
-local copyButton = makeButton("COPY LOG", 118, 84)
-local dumpButton = makeButton("DUMP", 208, 66)
-local updateButton = makeButton("REFRESH", 280, 78)
-local clearButton = makeButton("CLEAR LOG", 364, 84)
-local closeButton = makeButton("TUTUP", 454, 94)
+local scanButton = makeButton("MULAI SCAN", 12, 84)
+local watchButton = makeButton("WATCH", 102, 88)
+local copyButton = makeButton("COPY LOG", 196, 70)
+local dumpButton = makeButton("DUMP", 272, 56)
+local updateButton = makeButton("REFRESH", 334, 66)
+local clearButton = makeButton("CLEAR LOG", 406, 76)
+local closeButton = makeButton("TUTUP", 488, 56)
 
 local status = Instance.new("TextLabel")
 status.Size = UDim2.new(1, -236, 0, 22)
@@ -774,14 +1403,25 @@ local function showReportBox(report)
     showTextBox(report, "PassiveScanner_report.txt")
 end
 
+local function refreshStatus()
+    if Scanner.Watch and Scanner.Watch.Active then
+        status.Text = "Status: WATCH AKTIF | catatan: " .. #Scanner.Watch.Entries ..
+            " | penting: " .. #Scanner.Watch.Important .. " | " .. SCANNER_VERSION
+        status.TextColor3 = Color3.fromRGB(120, 205, 150)
+    else
+        status.Text = Scanner.Running and "Status: Memindai..." or
+            ("Status: Selesai | Temuan: " .. #Scanner.Results .. " | " .. SCANNER_VERSION)
+    end
+end
+Scanner.RefreshStatus = refreshStatus
+
 local function refreshLog()
     logText.Text = table.concat(Scanner.Logs, "\n")
     task.defer(function()
         logFrame.CanvasSize = UDim2.fromOffset(0, logText.AbsoluteSize.Y + 14)
         logFrame.CanvasPosition = Vector2.new(0, math.max(0, logFrame.CanvasSize.Y.Offset))
     end)
-    status.Text = Scanner.Running and "Status: Memindai..." or
-        ("Status: Selesai | Temuan: " .. #Scanner.Results .. " | " .. SCANNER_VERSION)
+    refreshStatus()
 end
 Scanner.RefreshLog = refreshLog
 
@@ -797,7 +1437,7 @@ table.insert(Scanner.Connections, copyButton.MouseButton1Click:Connect(function(
         return
     end
 
-    local report = Scanner.LastReport or buildScanReport(0, 0)
+    local report = Scanner.GetCombinedReport()
     local copied, method = copyTextToClipboard(report)
     -- Selalu tampilkan kotak laporan: executor bisa melapor sukses padahal clipboard tidak terisi.
     showReportBox(report)
@@ -910,6 +1550,20 @@ table.insert(Scanner.Connections, dumpButton.MouseButton1Click:Connect(function(
     end)
 end))
 
+Scanner.OnWatchState = function(active)
+    watchButton.Text = active and "STOP WATCH" or "WATCH"
+    watchButton.BackgroundColor3 = active and Color3.fromRGB(46, 92, 66) or Color3.fromRGB(42, 48, 59)
+    refreshStatus()
+end
+
+table.insert(Scanner.Connections, watchButton.MouseButton1Click:Connect(function()
+    if Scanner.Watch.Active then
+        Scanner.StopWatch("dihentikan manual")
+    else
+        task.spawn(Scanner.StartWatch)
+    end
+end))
+
 table.insert(Scanner.Connections, clearButton.MouseButton1Click:Connect(function()
     Scanner.Logs = {}
     Scanner.Results = {}
@@ -941,6 +1595,7 @@ end)
 
 function Scanner.Cleanup()
     Scanner.Running = false
+    pcall(Scanner.StopWatch, "scanner ditutup")
     for _, connection in ipairs(Scanner.Connections) do
         pcall(function() connection:Disconnect() end)
     end
@@ -952,3 +1607,6 @@ function Scanner.Cleanup()
 end
 
 addLog("Scanner aktif. Hanya satu halaman; mode pasif.")
+if AUTO_START_WATCH then
+    task.spawn(Scanner.StartWatch)
+end
