@@ -4,8 +4,8 @@ for _, key in ipairs({ "__n4thOpus", "__GTFarm" }) do -- __GTFarm = nama versi l
     G[key] = nil
 end
 local Session = {}
-Session.Version = "v6.7.42-fix61"
-Session.Build = "2026-12-13-placediag-fix61"
+Session.Version = "log-1.3"
+Session.Build = "2026-12-13-logsenjata-4"
 G.__n4thOpus = Session
 local function alive()
     return G.__n4thOpus == Session
@@ -111,7 +111,6 @@ do
     end
     PlayerGui = requiredChild(LocalPlayer, "PlayerGui")
     -- FIX: tunggu game benar-benar siap (GameReady + GameGui) sebelum memindai modul.
-    -- Sebelumnya pemindaian jalan saat game masih loading -> kadang gagal, kadang bisa.
     do
         if not game:IsLoaded() then
             Session.InitStep = "menunggu game selesai dimuat"
@@ -284,7 +283,6 @@ do
     local function resolveDatabase(match)
         if match.Truncated then return nil end
         -- Pilih hanya jika semua definisi kandidat lain tercakup dan identik.
-        -- Salinan tabel dan daftar subset yang koheren tidak dianggap konflik ID.
         for _, candidate in ipairs(match.Candidates) do
             local coherent = true
             for _, other in ipairs(match.Candidates) do
@@ -406,8 +404,6 @@ do
         Session.ModuleScan.FilterAt = os.clock()
         local api = filtergc or filter_gc
         if type(api) ~= "function" then return end
-        -- Filter native Arceus menghindari menyalin seluruh heap ke tabel Lua.
-        -- Hasil tetap divalidasi dan konflik database tetap diperiksa.
         local filters = {
             ItemDB = { 2, 4 }, Inventory = { "new", "add", "remove", "count", "used", "room", "select" },
             Net = { "call", "on", "worldTag", "CALLS", "EVENTS", "punch" },
@@ -486,8 +482,6 @@ do
     end
     local function structuralModule(name, retry)
         if not table.find(structuralNames, name) then return nil end
-        -- filtergc hanya dipindai sekali pada versi lama. Saat retry, izinkan
-        -- pemindaian ulang berkala agar modul yang terlambat muncul bisa ditemukan.
         if retry and os.clock() - (Session.ModuleScan.FilterAt or 0) > 3 then
             filteredTried, filteredMatches = false, {}
         end
@@ -535,10 +529,9 @@ do
         if not object and not reason then value, shapedObject, reason = structuralModule(name) end
         while not object and not reason and required and alive() and os.clock() < moduleDeadline do
             if value then break end
-            -- Satu batas waktu bersama; tidak menunggu folder Shared yang bisa sudah dipindah.
             if parent then parent:WaitForChild(name, math.min(1, moduleDeadline - os.clock()))
             else task.wait(0.25) end
-            task.wait(0.1) -- child bernama sama bisa berupa Folder; jangan melakukan busy loop
+            task.wait(0.1)
             refreshIndex()
             object, reason = findModule(parent, name)
             if not object and not reason then value, shapedObject, reason = structuralModule(name, true) end
@@ -574,16 +567,15 @@ do
     end
     WorldRemotes = ReplicatedStorage:FindFirstChild("WorldRemotes")
     SetTileRemote = WorldRemotes and WorldRemotes:FindFirstChild("SetTile")
-    -- FIX: ItemDB gagal ditemukan tidak lagi mematikan seluruh script (menu tetap muncul).
+    -- ItemDB gagal ditemukan tidak mematikan script: menu tetap muncul, pencarian cadangan ada di bagian Log.
     local okDB, _, itemDB, itemModule = pcall(loadModule, Shared, "ItemDB", true)
     if okDB and type(itemDB) == "table" then
         ItemDB = itemDB
     else
         Session.ItemDBMissing = true
-        warn("[n4th] ItemDB TIDAK ketemu (" .. tostring(_) .. "). Menu tetap dibuka, tapi fitur farming belum akan jalan. Tutup game, masuk lagi sampai benar-benar di dalam world, lalu execute ulang.")
+        warn("[n4th] ItemDB TIDAK ketemu (" .. tostring(_) .. "). Menu tetap dibuka; pencarian cadangan ItemDB akan dijalankan oleh script log.")
         ItemDB = {}
     end
-    -- Modul yang terpisah folder tetap bisa dicari melalui indeks client.
     Shared = (itemModule and itemModule.Parent) or Shared
     local _, inventory = loadModule(Shared, "Inventory", false)
     InventoryModule = inventory
@@ -616,7 +608,6 @@ end
 Session.InitStep = "WindUI"
 local WindUI
 do
-    -- File tag ini identik dengan release 1.6.66, tanpa redirect unduhan GitHub.
     local urls = {
         "https://raw.githubusercontent.com/Footagesus/WindUI/1.6.66/dist/main.lua",
         "https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua",
@@ -645,7 +636,6 @@ do
         error("[n4th] WindUI gagal diunduh setelah mencoba kedua URL: " .. lastError, 0)
     end
 
-    -- Inisialisasi hanya sekali, setelah respons berhasil dikompilasi.
     WindUI = downloadWindUI()()
 end
 Session.InitStep = "config dan referensi game"
@@ -653,15 +643,15 @@ Session.InitStep = "config dan referensi game"
 ---------------------------------------------------------------------
 -- LOG SENJATA: Flamethrower & Fuel Pack
 -- Hanya MENCATAT (tidak mengirim apa pun ke server): paket keluar/masuk, perubahan stok, perubahan tile.
+-- Baru di build 4: pencarian ItemDB cadangan + notifikasi/log "PAKAI" saat senjata dipakai.
 ---------------------------------------------------------------------
-Session.Version = "log-1.2"
-Session.Build = "2026-12-13-logsenjata-3"
 local Log = {
     On = false, Filter = false, Incoming = true, Raw = false, Diff = true,
     Lines = {}, Max = 600, Total = 0, T0 = os.clock(),
     Rate = {}, Dropped = {}, Wrapped = {}, Listened = {},
     HideNoise = true, Wear = {},
     Noise = { ["Net.move"] = true, ["SuperBroadcast"] = true },
+    Notify = true, Use = {}, LastNotify = {}, WStock = {},
 }
 
 local function ser(v, depth, seen)
@@ -818,6 +808,23 @@ local function heldText()
     end
     return t
 end
+
+-- Peran item: "Flamethrower" / "Fuel Pack" dari nama ItemDB.
+-- Kalau nama tidak terbaca, dugaan dari Net.wear: item di tangan = Flamethrower, di punggung = Fuel Pack.
+local function weaponRole(id)
+    if type(id) ~= "number" then return nil end
+    local nm = nameOf(ItemDB[id])
+    if nm then
+        nm = nm:lower()
+        if nm:find("flame", 1, true) then return "Flamethrower" end
+        if nm:find("fuel", 1, true) then return "Fuel Pack" end
+        return nil
+    end
+    local w = Log.Wear or {}
+    if id == w.hand then return "Flamethrower (dugaan)" end
+    if id == w.back then return "Fuel Pack (dugaan)" end
+    return nil
+end
 local function isWeaponHeld()
     local ids = { heldId(), Log.Wear and Log.Wear.hand, Log.Wear and Log.Wear.back }
     local known = false
@@ -830,6 +837,72 @@ local function isWeaponHeld()
         end
     end
     return not known -- nama tidak terbaca: jangan sembunyikan apa pun
+end
+
+-- ---------- ItemDB cadangan ----------
+local function dbCount()
+    local src = Session.ItemDBSource
+    local n = 0
+    if type(src) == "table" then for _ in pairs(src) do n = n + 1 end end
+    return n
+end
+local function scoreDB(v, want)
+    local checked, entries, named = 0, 0, 0
+    for id, it in pairs(v) do
+        checked = checked + 1
+        if type(id) == "number" and id >= 0 and id % 1 == 0 and type(it) == "table" then
+            entries = entries + 1
+            if nameOf(it) then named = named + 1 end
+        end
+        if checked >= 400 then break end
+    end
+    if entries < 10 or named / entries < 0.6 then return 0, 0 end
+    local total, bonus = 0, 0
+    for id, it in pairs(v) do
+        if type(id) == "number" and type(it) == "table" then total = total + 1 end
+        if total >= 5000 then break end
+    end
+    for _, id in ipairs(want) do
+        if type(rawget(v, id)) == "table" then bonus = bonus + 1 end
+    end
+    return total + bonus * 100000, bonus
+end
+function Log.findDB(force)
+    if not force and dbCount() > 0 then return true end
+    if Log.FindingDB then return false end
+    Log.FindingDB = true
+    local want = {}
+    local w = Log.Wear or {}
+    for _, id in ipairs({ w.hand, w.back, heldId(), 1746, 1748 }) do
+        if type(id) == "number" then want[#want + 1] = id end
+    end
+    local ok, objs = pcall(getgc or function() error("getgc tidak ada") end, true)
+    local best, bestScore, bestBonus
+    if ok and type(objs) == "table" then
+        local n = 0
+        for _, v in pairs(objs) do
+            n = n + 1
+            if n % 3000 == 0 then task.wait() end
+            if type(v) == "table" and not rawequal(v, Session.ItemDBSource) then
+                local okk, score, bonus = pcall(scoreDB, v, want)
+                if okk and score > 0 and (not bestScore or score > bestScore) then
+                    best, bestScore, bestBonus = v, score, bonus
+                end
+            end
+        end
+    end
+    Log.FindingDB = false
+    if best and (bestBonus > 0 or bestScore >= 50) then
+        Session.ItemDBSource = best
+        local count = dbCount()
+        local function nm(id)
+            return tostring(nameOf(best[id]))
+        end
+        Log.note(("ItemDB ditemukan: %d entri | #1746=%s #1748=%s"):format(count, nm(1746), nm(1748)))
+        return true
+    end
+    Log.note("ItemDB belum ketemu lewat pencarian cadangan" .. (ok and "" or " (getgc tidak tersedia)"))
+    return false
 end
 
 -- ---------- pencatat ----------
@@ -856,11 +929,51 @@ local function addLine(dir, chan, text)
     if #Log.Lines > Log.Max then table.remove(Log.Lines, 1) end
 end
 -- baris catatan tanpa filter/rate (info, hasil tombol)
-local function note(text)
+function Log.note(text)
     Log.Lines[#Log.Lines + 1] = ("%7.2f INFO %s"):format(os.clock() - Log.T0, text)
     Log.Total = Log.Total + 1
     if #Log.Lines > Log.Max then table.remove(Log.Lines, 1) end
     print("[n4th-log] " .. text)
+end
+local note = Log.note
+
+-- ---------- notifikasi & log pemakaian senjata ----------
+local function notify(title, content)
+    pcall(function()
+        WindUI:Notify({ Title = title, Content = content, Duration = 2.5, Icon = "flame" })
+    end)
+end
+-- kind: "pukul" (paket pukulan terkirim), "stok" (jumlah item berkurang), "tile" (tile berubah saat pegang senjata)
+function Log.useEvent(kind, role, text)
+    local now = os.clock()
+    Log.Use[kind] = (Log.Use[kind] or 0) + 1
+    local s = playerState()
+    local pos = s and ("(%.1f,%.1f f=%s)"):format(s.x, s.y, tostring(s.facing)) or "(?)"
+    local line = ("%7.2f PAKAI %-6s %s | %s | pos%s"):format(now - Log.T0, kind, role, text, pos)
+    Log.Lines[#Log.Lines + 1] = line
+    Log.Total = Log.Total + 1
+    if #Log.Lines > Log.Max then table.remove(Log.Lines, 1) end
+    print("[n4th-log] " .. line)
+    if Log.Notify then
+        local last = Log.LastNotify[kind] or -10
+        if now - last >= 0.8 then
+            Log.LastNotify[kind] = now
+            if kind == "stok" then
+                notify(role .. " terpakai", text)
+            elseif kind == "pukul" then
+                notify(role .. " dipakai (pukulan ke-" .. Log.Use[kind] .. ")", text:sub(1, 90))
+            else
+                notify(role .. ": " .. kind, text:sub(1, 90))
+            end
+        end
+    end
+end
+-- dipanggil dari hook saat paket pukulan dikirim
+function Log.onHit(chan, ...)
+    local w = Log.Wear or {}
+    local role = weaponRole(heldId()) or weaponRole(w.hand)
+    if not role then return end
+    Log.useEvent("pukul", role, chan .. " " .. packArgs(...):sub(1, 120))
 end
 
 -- ---------- hook paket keluar (Net.*.send, Net.call) ----------
@@ -869,13 +982,15 @@ local function wrapFn(chan, owner, key)
     if type(orig) ~= "function" or Log.Wrapped[orig] then return false end
     Log.Wrapped[orig] = true
     local function report(...)
+        if not alive() then return end
         if chan == "Net.wear" then -- selalu catat apa yang dipakai di tangan/punggung
             local t = ...
             if type(t) == "table" then
                 Log.Wear = { hand = rawget(t, "hand"), back = rawget(t, "back"), head = rawget(t, "head"), body = rawget(t, "body") }
             end
         end
-        if Log.On and alive() then pcall(addLine, "OUT", chan, packArgs(...)) end
+        if chan == "Net.punch" or chan == "Net.act" then pcall(Log.onHit, chan, ...) end
+        if Log.On then pcall(addLine, "OUT", chan, packArgs(...)) end
     end
     if type(hookfunction) == "function" then
         local old
@@ -1007,10 +1122,40 @@ task.spawn(function()
                     end
                 end
                 if c > 12 then addLine("TILE", "...", ("%d tile berubah sekaligus"):format(c)) end
+                if c > 0 then
+                    local w = Log.Wear or {}
+                    local role = weaponRole(heldId()) or weaponRole(w.hand)
+                    if role then Log.useEvent("tile", role, ("%d tile berubah di sekitar karakter"):format(c)) end
+                end
                 Log.PrevTile = tiles
             end)
             if not okk then Log.DiffErr = tostring(err) end
         end
+    end
+end)
+
+-- pemantau stok senjata: selalu jalan (tidak perlu Mulai log), memberi PAKAI saat jumlah item berkurang
+task.spawn(function()
+    while alive() do
+        task.wait(0.1)
+        pcall(function()
+            if not Log.Inv then return end
+            local ids = {}
+            local w = Log.Wear or {}
+            for _, id in ipairs({ w.hand, w.back, heldId() }) do if id then ids[id] = true end end
+            local snap = invSnapshot()
+            for id in pairs(ids) do
+                local role = weaponRole(id)
+                if role then
+                    local n = snap[id] or 0
+                    local prev = Log.WStock[id]
+                    if prev and n < prev then
+                        Log.useEvent("stok", role, ("%s: %d -> %d (%+d)"):format(itemLabel(id), prev, n, n - prev))
+                    end
+                    Log.WStock[id] = n
+                end
+            end
+        end)
     end
 end)
 
@@ -1129,6 +1274,12 @@ local StatusP = Tab:Paragraph({ Title = "Status", Desc = "Log mati. Nyalakan 'Mu
 local LogP = Tab:Paragraph({ Title = "Log terbaru", Desc = "-" })
 
 Tab:Toggle({
+    Title = "Notifikasi saat Flamethrower / Fuel Pack dipakai",
+    Desc = "Muncul notif tiap pukulan dan tiap Fuel Pack berkurang. Barisnya juga masuk log sebagai PAKAI, walau Mulai log belum menyala.",
+    Value = true,
+    Callback = function(on) Log.Notify = on end,
+})
+Tab:Toggle({
     Title = "Mulai log",
     Desc = "Catat paket keluar/masuk, stok, dan perubahan tile di sekitar karakter. Tidak mengirim apa pun ke server.",
     Value = false,
@@ -1173,8 +1324,15 @@ Tab:Toggle({
     Value = false,
     Callback = function(on) Log.Raw = on if on then Log.hookRaw() end end,
 })
-Tab:Button({ Title = "Info item Flamethrower / Fuel Pack", Desc = "Tulis semua data item dari ItemDB ke log",
-    Callback = function() pcall(Log.infoItems) end })
+Tab:Button({ Title = "Cari ulang ItemDB", Desc = "Pindai memori game untuk database item (nama item). Jalankan kalau nama item masih tampil sebagai #id",
+    Callback = function() task.spawn(function() Log.findDB(true) end) end })
+Tab:Button({ Title = "Info item Flamethrower / Fuel Pack", Desc = "Tulis semua data item dari ItemDB ke log (mencari ItemDB dulu kalau kosong)",
+    Callback = function()
+        task.spawn(function()
+            Log.findDB()
+            pcall(Log.infoItems)
+        end)
+    end })
 Tab:Button({ Title = "Info Inventory dan item dipegang", Desc = "Lihat field inventory dan item yang terbaca sebagai dipegang",
     Callback = function() pcall(Log.infoInv) end })
 Tab:Button({ Title = "Daftar paket Net", Desc = "Nama semua pengirim dan event Net",
@@ -1211,8 +1369,9 @@ task.spawn(function()
         pcall(function()
             local mute = {}
             for ch, n in pairs(Log.Dropped) do mute[#mute + 1] = ch .. ":" .. n end
-            StatusP:SetDesc(("%s | baris: %d | pegang: %s | referensi inv=%s world=%s pos=%s%s%s"):format(
-                Log.On and "LOG JALAN" or "log mati", Log.Total, heldText(),
+            StatusP:SetDesc(("%s | baris: %d | pegang: %s | ItemDB=%d entri | pakai: pukul=%d stok=%d tile=%d | referensi inv=%s world=%s pos=%s%s%s"):format(
+                Log.On and "LOG JALAN" or "log mati", Log.Total, heldText(), dbCount(),
+                Log.Use.pukul or 0, Log.Use.stok or 0, Log.Use.tile or 0,
                 tostring(Log.Inv ~= nil), tostring(Log.World ~= nil), tostring(Log.StateFn ~= nil),
                 #mute > 0 and (" | dibuang karena ramai: " .. table.concat(mute, ", ")) or "",
                 Log.DiffErr and (" | error diff: " .. Log.DiffErr) or ""))
@@ -1231,6 +1390,13 @@ task.spawn(function()
     pcall(Log.listen)
     note(("siap. referensi: inventory=%s world=%s posisi=%s"):format(
         tostring(Log.Inv ~= nil), tostring(Log.World ~= nil), tostring(Log.StateFn ~= nil)))
+    -- ItemDB kosong: cari lewat pemindaian cadangan, ulangi beberapa kali
+    local tries = 0
+    while alive() and dbCount() == 0 and tries < 5 do
+        tries = tries + 1
+        if Log.findDB() then break end
+        task.wait(10)
+    end
     -- cek diam-diam: hanya memberi tahu, tidak memuat ulang sendiri
     local src = remoteSource()
     local rb = src and buildOf(src)
@@ -1239,6 +1405,7 @@ end)
 
 function Session.Cleanup()
     Log.On = false
+    Log.Notify = false
     pcall(function() Window:Destroy() end)
 end
 Session.Ready = true
