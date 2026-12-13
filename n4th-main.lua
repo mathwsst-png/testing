@@ -1,1645 +1,1149 @@
---[[
-    PASSIVE SCANNER v1.3.0
-    Tujuan:
-      - Memindai script/module yang terlihat dari sisi client.
-      - Mencari indikasi Kick, Disconnect, Teleport, Shutdown, dan pola timer.
-      - Mencari KANDIDAT TIMER AUTO-KELUAR (Kick/Teleport + wait/delay/ambang waktu).
-      - Memeriksa nama Remote/Value/Attribute yang berbau kick/afk/session/timer.
-    Catatan:
-      - Tidak melakukan Kick, Teleport, Rejoin, atau mengubah game.
-      - Client tidak dapat membaca ServerScriptService/server source.
-      - Pembacaan Source/decompile bergantung pada kemampuan executor.
-]]
-
-local SCANNER_VERSION = "v1.3.0" -- Versi UI scanner.
-local AUTO_START_WATCH = true -- true: mode WATCH langsung aktif saat script dijalankan (ubah ke false untuk menyalakan manual).
-local SCANNER_UPDATE_URL = "https://raw.githubusercontent.com/mathwsst-png/testing/refs/heads/main/n4th-main.lua"
-
-local Players = game:GetService("Players")
-local CoreGui = game:GetService("CoreGui")
-local LocalPlayer = Players.LocalPlayer
-
-local ENV = (getgenv and getgenv()) or _G
-if ENV.__PassiveScanner and ENV.__PassiveScanner.Cleanup then
-    pcall(ENV.__PassiveScanner.Cleanup)
+local G = (getgenv and getgenv()) or _G
+for _, key in ipairs({ "__n4thOpus", "__GTFarm" }) do -- __GTFarm = nama versi lama
+    if G[key] and G[key].Cleanup then pcall(G[key].Cleanup) end
+    G[key] = nil
 end
-
-local Scanner = {
-    Running = false,
-    Logs = {},
-    Connections = {},
-    Gui = nil,
-    Results = {},
-    LastReport = nil,
-}
-ENV.__PassiveScanner = Scanner
-
-local SEVERITY_RANK = {TINGGI = 1, SEDANG = 2, RENDAH = 3, INFO = 4}
-
-local function addLog(message)
-    local line = os.date("%H:%M:%S") .. "  " .. tostring(message)
-    table.insert(Scanner.Logs, line)
-    if #Scanner.Logs > 250 then
-        table.remove(Scanner.Logs, 1)
-    end
-    if Scanner.RefreshLog then
-        pcall(Scanner.RefreshLog)
-    end
-    print("[SCANNER] " .. tostring(message))
+local Session = {}
+Session.Version = "v6.7.42-fix61"
+Session.Build = "2026-12-13-placediag-fix61"
+G.__n4thOpus = Session
+local function alive()
+    return G.__n4thOpus == Session
 end
-
-local function safeFullName(obj)
-    local ok, result = pcall(function()
-        return obj:GetFullName()
-    end)
-    return ok and result or tostring(obj)
-end
-
-local function formatSeconds(n)
-    n = tonumber(n) or 0
-    if n >= 3600 then
-        return string.format("%gs (%.2g jam)", n, n / 3600)
-    elseif n >= 60 then
-        return string.format("%gs (%.3g menit)", n, n / 60)
-    end
-    return string.format("%gs", n)
-end
-
-local function getSource(scriptObject)
-    -- Script.Source biasanya dibatasi. Gunakan hanya jika executor mengizinkan.
-    local ok, source = pcall(function()
-        return scriptObject.Source
-    end)
-    if ok and type(source) == "string" and #source > 0 then
-        return source, "Source"
-    end
-
-    -- Beberapa executor menyediakan decompile; hasilnya tetap hanya dibaca.
-    if type(decompile) == "function" then
-        local ok2, result = pcall(decompile, scriptObject)
-        if ok2 and type(result) == "string" and #result > 0 then
-            return result, "decompile"
-        end
-    end
-
-    return nil, "source tidak dapat dibaca"
-end
-
-local PATTERNS = {
-    -- Perbaikan v1.2.4: pola lama "%.Kick" tidak menangkap player:Kick(...). Sekarang ":" dan "." sama-sama dicocokkan.
-    {name = "Kick", pattern = "[:%.]%s*Kick%s*%(", severity = "TINGGI",
-     explanation = "Ada pemanggilan method Kick pada source."},
-    {name = "Kick by name", pattern = "[^:%.%w_][Kk]ick%w*%s*%(",
-     severity = "SEDANG", explanation = "Ada fungsi bernama kick (perlu verifikasi manual)."},
-    {name = "Shutdown", pattern = "[:%.]%s*Shutdown%s*%(",
-     severity = "TINGGI", explanation = "Ada pemanggilan Shutdown (menutup server/game)."},
-    {name = "Teleport", pattern = "TeleportService%s*:%s*Teleport",
-     severity = "SEDANG", explanation = "Ada pemanggilan TeleportService:Teleport*."},
-    {name = "TeleportAsync", pattern = "TeleportAsync%s*%(",
-     severity = "SEDANG", explanation = "Ada pemanggilan TeleportAsync."},
-    {name = "Disconnect", pattern = "Disconnect%s*%(",
-     severity = "RENDAH", explanation = "Ada pemanggilan Disconnect; biasanya hanya memutus koneksi event."},
-    {name = "Error/disconnect UI", pattern = "ErrorMessageChanged",
-     severity = "RENDAH", explanation = "Script memantau perubahan pesan error/disconnect."},
-    {name = "WorldClosed", pattern = "WorldClosed",
-     severity = "RENDAH", explanation = "Script merujuk event WorldClosed."},
-    {name = "Kata kunci AFK/session", pattern = "[Aa][Ff][Kk]",
-     severity = "INFO", explanation = "Ada kata AFK; bisa terkait sistem idle."},
-    {name = "Kata kunci session/playtime", pattern = "[Ss]ession[%w_]*[Tt]ime",
-     severity = "INFO", explanation = "Ada penghitung durasi sesi."},
-}
-
-local KICKLIKE = {
-    ["Kick"] = true, ["Kick by name"] = true, ["Shutdown"] = true,
-    ["Teleport"] = true, ["TeleportAsync"] = true,
-}
-
-local function excerpt(source, position)
-    local startAt = math.max(1, position - 100)
-    local endAt = math.min(#source, position + 180)
-    local text = source:sub(startAt, endAt):gsub("[\r\n]+", " ")
-    return text
-end
-
--- Cari petunjuk timer di sekitar pemanggilan Kick/Teleport/Shutdown.
-local TIMER_KEYWORDS = {
-    {"AFK", "AFK"}, {"[Ii]dle", "idle"}, {"[Ss]ession", "session"},
-    {"[Pp]lay[Tt]ime", "playtime"}, {"[Tt]ime[Ll]imit", "timelimit"},
-    {"[Mm]ax[Tt]ime", "maxtime"}, {"[Ii]nactiv", "inactive"},
-    {"[Ll]ifetime", "lifetime"}, {"[Cc]ountdown", "countdown"},
-    {"[Aa]uto[Kk]ick", "autokick"},
-}
-
-local function findTimerHints(source, position)
-    local window = source:sub(math.max(1, position - 1500), math.min(#source, position + 200))
-    local hints, seen = {}, {}
-    local hasNumeric, hasTime, hasKeyword = false, false, false
-    local function add(text)
-        if not seen[text] then
-            seen[text] = true
-            table.insert(hints, text)
-        end
-    end
-
-    for _, pat in ipairs({"wait%s*%(%s*([%d%.]+)", "[Dd]elay%s*%(%s*([%d%.]+)"}) do
-        for number in window:gmatch(pat) do
-            local n = tonumber(number)
-            if n and n >= 10 then
-                add("wait/delay " .. formatSeconds(n))
-                hasNumeric = true
-            end
-        end
-    end
-    for op, number in window:gmatch("([<>]=?)%s*([%d%.]+)") do
-        local n = tonumber(number)
-        if n and n >= 60 then
-            add("ambang " .. op .. " " .. formatSeconds(n))
-            hasNumeric = true
-        end
-    end
-    for a, b in window:gmatch("(%d+)%s*%*%s*(%d+)") do
-        local n = tonumber(a) * tonumber(b)
-        if n >= 60 then
-            add("hitungan " .. a .. "*" .. b .. " = " .. formatSeconds(n))
-            hasNumeric = true
-        end
-    end
-    if window:find("tick%s*%(") or window:find("os%.time") or window:find("os%.clock")
-        or window:find("DistributedGameTime") or window:find("GetServerTimeNow") then
-        add("memakai fungsi waktu (tick/os.time/dll)")
-        hasTime = true
-    end
-    for _, kw in ipairs(TIMER_KEYWORDS) do
-        if window:find(kw[1]) then
-            add("kata kunci: " .. kw[2])
-            hasKeyword = true
-        end
-    end
-
-    local severity = (hasNumeric or hasKeyword) and "TINGGI" or (hasTime and "SEDANG" or nil)
-    return hints, severity
-end
-
-local function analyzeSource(scriptObject, source, sourceType)
-    local found = {}
-    local hasKickLike = false
-    for _, item in ipairs(PATTERNS) do
-        local startAt = 1
-        while true do
-            local s, e = source:find(item.pattern, startAt)
-            if not s then break end
-            table.insert(found, {
-                name = item.name,
-                severity = item.severity,
-                explanation = item.explanation,
-                excerpt = excerpt(source, s),
-                position = s,
-            })
-            if KICKLIKE[item.name] then hasKickLike = true end
-            startAt = e + 1
-        end
-    end
-
-    -- Hubungkan Kick/Teleport/Shutdown dengan petunjuk timer di sekitarnya.
-    local candidateAdded = false
-    local extra = {}
-    for _, hit in ipairs(found) do
-        if KICKLIKE[hit.name] then
-            local hints, severity = findTimerHints(source, hit.position)
-            if severity then
-                candidateAdded = true
-                table.insert(extra, {
-                    name = "KANDIDAT TIMER AUTO-KELUAR",
-                    severity = severity,
-                    explanation = "Pemanggilan " .. hit.name .. " berdekatan dengan penanda waktu. Kemungkinan sistem keluar otomatis.",
-                    excerpt = "Petunjuk: " .. table.concat(hints, "; ") .. " || Kode: " .. hit.excerpt,
-                    position = hit.position,
-                })
-            end
-        end
-    end
-    for _, hit in ipairs(extra) do table.insert(found, hit) end
-
-    -- Cari indikasi loop/timer. Ini bukan bukti bahwa loop menjalankan Kick.
-    local hasLoop = source:find("while%s+true") or source:find("while%s+[%w_%.]+%s+do")
-    local waits, longWaits = {}, {}
-    for _, pat in ipairs({"task%.wait%s*%(%s*([%d%.]+)", "wait%s*%(%s*([%d%.]+)", "task%.delay%s*%(%s*([%d%.]+)"}) do
-        for number in source:gmatch(pat) do
-            local n = tonumber(number)
-            if n then
-                table.insert(waits, n)
-                if n >= 60 then table.insert(longWaits, n) end
-            end
-        end
-    end
-
-    if hasKickLike and not candidateAdded and #longWaits > 0 then
-        table.sort(longWaits)
-        local shown = {}
-        for _, n in ipairs(longWaits) do table.insert(shown, formatSeconds(n)) end
-        table.insert(found, {
-            name = "Kick/Teleport + wait panjang (script sama)",
-            severity = "SEDANG",
-            explanation = "Script punya Kick/Teleport dan juga wait/delay >= 60 detik, tetapi tidak berdekatan. Perlu dicek manual.",
-            excerpt = "Nilai wait panjang: " .. table.concat(shown, ", "),
-            position = 0,
-        })
-    end
-
-    if hasLoop and #waits > 0 then
-        local unique = {}
-        for _, n in ipairs(waits) do
-            unique[tostring(n)] = true
-        end
-        local values = {}
-        for n in pairs(unique) do table.insert(values, n) end
-        table.sort(values, function(a, b) return tonumber(a) < tonumber(b) end)
-        table.insert(found, {
-            name = "Pola loop + timer",
-            severity = "INFO",
-            explanation = "Ditemukan loop dan nilai delay/wait.",
-            excerpt = "wait/delay: " .. table.concat(values, ", ") .. " detik",
-            position = 0,
-        })
-    end
-
-    local counts = {}
-    for _, hit in ipairs(found) do
-        table.insert(Scanner.Results, {
-            script = safeFullName(scriptObject),
-            class = scriptObject.ClassName,
-            sourceType = sourceType,
-            hit = hit,
-        })
-        -- Hanya temuan penting yang dicatat satu per satu di log.
-        if hit.severity == "TINGGI" or hit.severity == "SEDANG" then
-            addLog("[" .. hit.severity .. "] " .. hit.name .. " | " .. safeFullName(scriptObject))
-        else
-            counts[hit.name] = (counts[hit.name] or 0) + 1
-        end
+-- Alias executor tetap lokal agar lingkungan game tidak ikut berubah.
+local getgc = getgc or get_gc_objects
+local getmodules = getmodules or get_modules
+local gethui = gethui or get_hidden_gui
+function Session.connectionFunction(connection)
+    if type(connection) == "function" then return connection end
+    local ok, fn = pcall(function() return connection.Function end)
+    if ok and type(fn) == "function" then return fn end
+    if type(getconnectionfunction) == "function" then
+        ok, fn = pcall(getconnectionfunction, connection)
+        if ok and type(fn) == "function" then return fn end
     end
 end
-
--- Pemeriksaan nama instance (server script tidak terlihat, tetapi Remote/Value/Attribute sering terlihat).
-local NAME_KEYS = {
-    {"autokick", "TINGGI"}, {"kick", "SEDANG"}, {"afk", "SEDANG"}, {"idle", "SEDANG"},
-    {"session", "SEDANG"}, {"rejoin", "SEDANG"}, {"shutdown", "SEDANG"}, {"autoexit", "SEDANG"},
-    {"timelimit", "SEDANG"}, {"serverlife", "SEDANG"}, {"timeleft", "INFO"}, {"countdown", "INFO"},
-    {"playtime", "INFO"}, {"maxtime", "INFO"}, {"timer", "INFO"},
-}
-
-local function matchNameKey(text)
-    text = tostring(text):lower()
-    for _, item in ipairs(NAME_KEYS) do
-        if text:find(item[1], 1, true) then
-            return item[1], item[2]
-        end
-    end
-    return nil
+function Session.scanStep(budget, visited)
+    if visited % 64 ~= 0 or os.clock() < budget.next then return end
+    task.wait()
+    budget.next = os.clock() + 0.001
 end
-
-local function scanInstances()
-    local roots = {}
-    for _, name in ipairs({"ReplicatedStorage", "ReplicatedFirst", "Workspace"}) do
-        local ok, svc = pcall(function() return game:GetService(name) end)
-        if ok and svc then table.insert(roots, svc) end
+Session.InitStep = "layanan game"
+function Session.download(url)
+    local lastError = "respons kosong"
+    local function checked(source)
+        if type(source) ~= "string" or source:match("^%s*$") then return nil, "respons kosong" end
+        if source:match("^%s*<") then return nil, "server mengirim HTML, bukan script/metadata" end
+        if source:match("^%s*[45]%d%d[:%s]") then return nil, source:sub(1, 120) end
+        return source
     end
-    if LocalPlayer then table.insert(roots, LocalPlayer) end
-
-    local count, checked = 0, 0
-    local function report(obj, key, severity, what)
-        count = count + 1
-        local info = obj.ClassName
-        if obj:IsA("ValueBase") then
-            local okV, v = pcall(function() return obj.Value end)
-            if okV then info = info .. " = " .. tostring(v) end
-        end
-        table.insert(Scanner.Results, {
-            script = safeFullName(obj),
-            class = obj.ClassName,
-            sourceType = "instance",
-            hit = {
-                name = "Nama mencurigakan (" .. key .. ")",
-                severity = severity,
-                explanation = what,
-                excerpt = info,
-                position = 0,
-            },
-        })
-        if severity ~= "INFO" then
-            addLog("[" .. severity .. "] Nama '" .. key .. "' | " .. safeFullName(obj))
-        end
-    end
-
-    for _, root in ipairs(roots) do
-        local list = {}
-        pcall(function() list = root:GetDescendants() end)
-        for _, obj in ipairs(list) do
-            checked = checked + 1
-            if checked % 400 == 0 then task.wait() end
-            if not Scanner.Running then return count end
-            local isInteresting = obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction")
-                or obj:IsA("BindableEvent") or obj:IsA("BindableFunction")
-                or obj:IsA("ValueBase") or obj:IsA("Configuration")
-            if isInteresting then
-                local key, severity = matchNameKey(obj.Name)
-                if key then
-                    report(obj, key, severity, "Nama instance berkaitan dengan sistem kick/timer. Dilihat dari nama saja, belum tentu terbukti.")
+    local ok, source = pcall(function() return game:HttpGet(url) end)
+    if ok then
+        local valid, reason = checked(source)
+        if valid then return valid end
+        lastError = reason
+    else lastError = tostring(source) end
+    local seen = {}
+    for _, api in ipairs({ request or false, http_request or false, (syn and syn.request) or false, (http and http.request) or false }) do
+        if type(api) == "function" and not seen[api] then
+            seen[api] = true
+            local sent, response = pcall(api, { Url = url, Method = "GET" })
+            if sent and type(response) == "table" then
+                local status = tonumber(response.StatusCode or response.Status)
+                if status and (status < 200 or status >= 300) then
+                    lastError = "HTTP " .. tostring(status)
+                else
+                    local valid, reason = checked(response.Body or response.body)
+                    if valid then return valid end
+                    lastError = reason
                 end
-            end
-            if isInteresting or obj:IsA("Folder") or obj:IsA("ModuleScript") then
-                local okA, attrs = pcall(function() return obj:GetAttributes() end)
-                if okA and type(attrs) == "table" then
-                    for attrName, attrValue in pairs(attrs) do
-                        local key, severity = matchNameKey(attrName)
-                        if key then
-                            report(obj, key, severity, "Attribute '" .. tostring(attrName) .. "' = " .. tostring(attrValue))
-                        end
-                    end
-                end
-            end
+            else lastError = tostring(response) end
         end
     end
-    return count
+    error("[n4th] Unduh gagal: " .. tostring(lastError), 0)
 end
-
-local function getRoots()
-    local roots = {}
-    local function push(obj)
-        if obj then table.insert(roots, obj) end
+print("[n4th] Memuat build " .. Session.Build)
+task.delay(45, function()
+    if alive() and not Session.Ready then
+        warn("[n4th] Masih memuat: " .. tostring(Session.InitStep)
+            .. ". Kirim baris ini jika menu belum muncul.")
     end
-
-    push(game:GetService("ReplicatedStorage"))
-    push(game:GetService("ReplicatedFirst"))
-    push(game:GetService("StarterPlayer"))
-    push(game:GetService("StarterGui"))
-    push(game:GetService("Workspace"))
-    push(game:GetService("Lighting"))
-    push(game:GetService("Players"))
-    pcall(function() push(LocalPlayer:FindFirstChildOfClass("PlayerGui")) end)
-
-    -- CoreGui berisi UI client; hanya scan yang bisa diakses.
-    pcall(function() push(CoreGui) end)
-
-    return roots
-end
-
--- Lewati script bawaan Roblox (DevConsole, PlayerModule, dll) agar laporan tidak penuh noise.
-local INTERNAL_SEGMENTS = {"PlayerModule", "RbxCharacterSounds", "PlayerScriptsLoader", "BubbleChat"}
-
-local function isRobloxInternal(obj)
-    local ok, name = pcall(function() return obj:GetFullName() end)
-    if not ok or type(name) ~= "string" then return false end
-    if name:find("CoreGui.RobloxGui", 1, true) == 1 then return true end
-    local padded = "." .. name .. "."
-    for _, segment in ipairs(INTERNAL_SEGMENTS) do
-        if padded:find("." .. segment .. ".", 1, true) then
-            return true
-        end
-    end
-    return false
-end
-
-local function collectScripts()
-    local found, seen = {}, {}
-    for _, root in ipairs(getRoots()) do
-        local descendants = {}
-        pcall(function() descendants = root:GetDescendants() end)
-        for _, obj in ipairs(descendants) do
-            if (obj:IsA("LocalScript") or obj:IsA("ModuleScript")) and not seen[obj]
-                and not isRobloxInternal(obj) then
-                seen[obj] = true
-                table.insert(found, obj)
-            end
-        end
-        if root:IsA("LocalScript") or root:IsA("ModuleScript") then
-            if not seen[root] and not isRobloxInternal(root) then
-                seen[root] = true
-                table.insert(found, root)
-            end
-        end
-    end
-    return found
-end
-
-local function trim(text, limit)
-    text = tostring(text)
-    if #text > limit then
-        return text:sub(1, limit) .. "..."
-    end
-    return text
-end
-
-local function buildScanReport(readable, unreadable)
-    -- Urutkan: TINGGI -> SEDANG -> RENDAH -> INFO.
-    table.sort(Scanner.Results, function(a, b)
-        local ra, rb = SEVERITY_RANK[a.hit.severity] or 9, SEVERITY_RANK[b.hit.severity] or 9
-        if ra ~= rb then return ra < rb end
-        if a.script ~= b.script then return a.script < b.script end
-        return (a.hit.position or 0) < (b.hit.position or 0)
-    end)
-
-    local totals = {TINGGI = 0, SEDANG = 0, RENDAH = 0, INFO = 0}
-    for _, result in ipairs(Scanner.Results) do
-        totals[result.hit.severity] = (totals[result.hit.severity] or 0) + 1
-    end
-
-    local lines = {
-        "PASSIVE SCANNER " .. SCANNER_VERSION .. " - HASIL PEMINDAIAN",
-        "Waktu: " .. os.date("%Y-%m-%d %H:%M:%S"),
-        "Script terbaca: " .. tostring(readable) .. " | tidak terbaca: " .. tostring(unreadable),
-        string.format("Temuan: %d  (TINGGI %d | SEDANG %d | RENDAH %d | INFO %d)",
-            #Scanner.Results, totals.TINGGI, totals.SEDANG, totals.RENDAH, totals.INFO),
-        string.rep("=", 55),
-    }
-
-    if #Scanner.Results == 0 then
-        table.insert(lines, "Tidak ada pola yang cocok pada source yang berhasil dibaca.")
-    end
-
-    -- Bagian 1: TINGGI dan SEDANG, lengkap dengan potongan kode.
-    local condensed, condensedOrder = {}, {}
-    local index = 0
-    for _, result in ipairs(Scanner.Results) do
-        local sev = result.hit.severity
-        if sev == "TINGGI" or sev == "SEDANG" then
-            index = index + 1
-            table.insert(lines, "")
-            table.insert(lines, string.format("[%d] [%s] %s", index, sev, result.hit.name))
-            table.insert(lines, "Script: " .. result.script .. " (" .. tostring(result.class) .. ", " .. tostring(result.sourceType) .. ")")
-            table.insert(lines, "Keterangan: " .. result.hit.explanation)
-            table.insert(lines, "Potongan: " .. trim(result.hit.excerpt, 420))
-        else
-            -- Bagian 2: RENDAH/INFO diringkas satu baris per script + jenis temuan.
-            local key = sev .. "|" .. result.script .. "|" .. result.hit.name
-            if not condensed[key] then
-                condensed[key] = {severity = sev, script = result.script, name = result.hit.name,
-                    count = 0, note = result.hit.name == "Pola loop + timer" and result.hit.excerpt or nil}
-                table.insert(condensedOrder, key)
-            end
-            condensed[key].count = condensed[key].count + 1
-        end
-    end
-
-    if #condensedOrder > 0 then
-        table.insert(lines, "")
-        table.insert(lines, string.rep("-", 55))
-        table.insert(lines, "RINGKASAN TEMUAN RENDAH/INFO (tanpa potongan kode)")
-        for _, key in ipairs(condensedOrder) do
-            local c = condensed[key]
-            local line = string.format("[%s] %dx %s | %s", c.severity, c.count, c.name, c.script)
-            if c.note then line = line .. " | " .. trim(c.note, 100) end
-            table.insert(lines, line)
-        end
-    end
-
-    table.insert(lines, "")
-    table.insert(lines, "CATATAN: Hasil berupa indikasi pola, bukan bukti pasti. Script server tersembunyi tidak dapat diperiksa dari client.")
-    return table.concat(lines, "\n")
-end
-
--- Bersihkan teks agar aman disalin (karakter kontrol / byte non-UTF8 bisa membuat clipboard gagal).
-local function sanitizeText(text)
-    text = tostring(text)
-    text = text:gsub("%c", function(c)
-        if c == "\n" or c == "\t" then return c end
-        return " "
-    end)
-    if utf8 and utf8.len and not utf8.len(text) then
-        text = text:gsub("[\128-\255]", "?")
-    end
-    return text
-end
-
-local function copyTextToClipboard(report)
-    report = sanitizeText(report)
-
-    -- Panggil langsung sebagai global (paling andal di executor).
-    local candidates = {
-        {"setclipboard", type(setclipboard) == "function" and setclipboard or nil},
-        {"toclipboard", type(toclipboard) == "function" and toclipboard or nil},
-        {"writeclipboard", type(writeclipboard) == "function" and writeclipboard or nil},
-        {"Clipboard.set", (type(Clipboard) == "table" and type(Clipboard.set) == "function") and Clipboard.set or nil},
-    }
-
-    for _, item in ipairs(candidates) do
-        local name, fn = item[1], item[2]
-        if fn then
-            local ok = pcall(fn, report)
-            if ok then return true, name end
-        end
-    end
-
-    -- Fallback: cari lewat environment.
-    for _, environment in ipairs({ENV, _G}) do
-        for _, name in ipairs({"setclipboard", "toclipboard", "writeclipboard"}) do
-            local fn = environment and environment[name]
-            if type(fn) == "function" and pcall(fn, report) then
-                return true, name
-            end
-        end
-    end
-
-    return false, "API clipboard tidak tersedia/ditolak executor"
-end
-
-local function scan()
-    if Scanner.Running then return end
-    Scanner.Running = true
-    Scanner.Results = {}
-    addLog("Mulai pemindaian script yang terlihat dari client...")
-    local scripts = collectScripts()
-    addLog("Objek script ditemukan: " .. #scripts .. " (PlayerModule & script bawaan dilewati)")
-
-    local readable, unreadable = 0, 0
-    for index, scriptObject in ipairs(scripts) do
-        if not Scanner.Running then break end
-        local source, sourceType = getSource(scriptObject)
-        if source then
-            readable = readable + 1
-            analyzeSource(scriptObject, source, sourceType)
-        else
-            unreadable = unreadable + 1
-        end
-        if index % 30 == 0 then task.wait() end
-    end
-
-    if Scanner.Running then
-        addLog("Memeriksa nama Remote/Value/Attribute yang berbau kick/timer...")
-        local instanceHits = scanInstances()
-        addLog("Temuan dari nama instance: " .. tostring(instanceHits))
-    end
-
-    Scanner.Running = false
-    addLog("Selesai. Terbaca: " .. readable .. " | Tidak terbaca: " .. unreadable ..
-        " | Temuan: " .. #Scanner.Results)
-    if #Scanner.Results == 0 then
-        addLog("Tidak ada pola yang cocok pada source yang berhasil dibaca. Ini bukan jaminan server bebas dari mekanisme tersebut.")
-    end
-
-    local report = buildScanReport(readable, unreadable)
-    Scanner.LastReport = report
-    local copied, method = copyTextToClipboard(report)
-    if copied then
-        addLog("Perintah salin otomatis dijalankan via " .. method .. ". Coba paste untuk memastikan.")
-    else
-        addLog("Gagal auto-copy: " .. method .. ". Tekan COPY LOG untuk salin manual.")
-    end
-end
-
--- ====================== MODE WATCH (pasif) ======================
--- Hanya MENGAMATI: event Remote dari server, perubahan Value/Attribute, teks di layar,
--- pesan error/disconnect, teleport, dan pemain keluar. Tidak mengirim apa pun ke server.
--- Hasil otomatis disalin ke clipboard saat ada kejadian penting (disconnect, teleport, dll),
--- berkala tiap 60 detik jika ada catatan baru, dan saat WATCH dihentikan.
-local WATCH_FILE = "PassiveScanner_watch.txt"
-local WATCH_PREV_FILE = "PassiveScanner_watch_prev.txt"
-local MAX_ENTRIES = 1200
-local MAX_IMPORTANT = 300
-
-local Watch = {
-    Active = false,
-    Token = 0,
-    Entries = {},
-    Important = {},
-    Connections = {},
-    Limiters = {},
-    Counts = {},
-    Hooked = {},
-    HookedAttr = {},
-    LastText = {},
-    RecentLeaves = {},
-    Start = 0,
-    StartTime = 0,
-    SrvStart = nil,
-    Dirty = false,
-    LastCopy = 0,
-    EndedManual = false,
-    DiscTime = nil,
-    DiscSess = nil,
-    DiscSrv = nil,
-    DiscKind = nil,
-    Prev = nil,
-}
-Scanner.Watch = Watch
-
-local function fmtClock(sec)
-    sec = math.max(0, math.floor(tonumber(sec) or 0))
-    return string.format("%d:%02d:%02d", math.floor(sec / 3600), math.floor((sec % 3600) / 60), sec % 60)
-end
-
-local function serverNow()
-    local ok, t = pcall(function() return workspace.DistributedGameTime end)
-    if ok and type(t) == "number" then return t end
-    return nil
-end
-
--- Pembatas frekuensi: tampilkan maxFirst kejadian pertama, sesudahnya paling cepat tiap 'interval' detik.
-local function allow(key, maxFirst, interval)
-    local now = os.clock()
-    local state = Watch.Limiters[key]
-    if not state then
-        Watch.Limiters[key] = {n = 1, last = now, skipped = 0}
-        return true, 0
-    end
-    state.n = state.n + 1
-    if state.n <= maxFirst or (now - state.last) >= interval then
-        local skipped = state.skipped
-        state.skipped = 0
-        state.last = now
-        return true, skipped
-    end
-    state.skipped = state.skipped + 1
-    return false, 0
-end
-
-local function skipNote(skipped)
-    if skipped and skipped > 0 then
-        return " [+" .. skipped .. " kejadian serupa diabaikan]"
-    end
-    return ""
-end
-
-local WARN_WORDS = {
-    "kick", "afk", "restart", "shutdown", "server akan", "server will", "sisa waktu",
-    "time left", "timeleft", "minutes left", "menit", "expire", "dikeluarkan", "disconnect",
-    "rejoin", "waktu habis", "time's up", "times up", "peringatan", "inactiv", "maintenance",
-    "server closing", "session", "sesi",
-}
-
-local function containsWarn(text)
-    if type(text) ~= "string" then return false end
-    local lower = text:lower()
-    for _, word in ipairs(WARN_WORDS) do
-        if lower:find(word, 1, true) then return true, word end
-    end
-    return false
-end
-
-local function describe(v, depth)
-    depth = depth or 0
-    local tv = typeof(v)
-    if tv == "string" then
-        local clean = v:gsub("%c", " ")
-        return '"' .. trim(clean, 100) .. '"'
-    elseif tv == "number" or tv == "boolean" or tv == "nil" then
-        return tostring(v)
-    elseif tv == "Instance" then
-        return safeFullName(v)
-    elseif tv == "table" then
-        if depth >= 2 then return "{...}" end
-        local parts, n = {}, 0
-        for k, val in pairs(v) do
-            n = n + 1
-            if n > 6 then
-                table.insert(parts, "...")
-                break
-            end
-            table.insert(parts, tostring(k) .. "=" .. describe(val, depth + 1))
-        end
-        return "{" .. table.concat(parts, ", ") .. "}"
-    end
-    return trim(tostring(v), 60)
-end
-
--- importance: 0 = biasa, 1 = penting (masuk ringkasan + log UI), 2 = kritis (juga memicu auto-salin).
-local function record(category, text, importance)
-    if not Watch.Active then return end
-    importance = importance or 0
-    local entry = {
-        t = os.clock() - Watch.Start,
-        srv = serverNow(),
-        category = category,
-        text = tostring(text),
-        important = importance >= 1,
-    }
-    table.insert(Watch.Entries, entry)
-    if #Watch.Entries > MAX_ENTRIES then table.remove(Watch.Entries, 1) end
-    if entry.important then
-        table.insert(Watch.Important, entry)
-        if #Watch.Important > MAX_IMPORTANT then table.remove(Watch.Important, 1) end
-        addLog("[WATCH] " .. category .. ": " .. trim(entry.text, 140))
-    end
-    if category ~= "HB" then Watch.Dirty = true end
-    -- Tandai momen pertama terputus, agar durasi sesi tidak ikut bertambah selama dialog error dibiarkan terbuka.
-    local discKind
-    if category == "DISCONNECT" then
-        discKind = "DISCONNECT"
-    elseif category == "PEMAIN" and entry.text:find("LocalPlayer", 1, true) == 1 then
-        discKind = "KELUAR"
-    elseif category == "TELEPORT" and entry.text:find("OnTeleport", 1, true) == 1
-        and not entry.text:find("Failed", 1, true) then
-        discKind = "TELEPORT"
-    end
-    if discKind then
-        if not Watch.DiscTime then
-            Watch.DiscTime = os.time()
-            Watch.DiscSess = entry.t
-            Watch.DiscSrv = entry.srv
-            Watch.DiscKind = discKind
-        elseif Watch.DiscKind == "KELUAR" and discKind ~= "KELUAR" then
-            Watch.DiscKind = discKind -- jenis yang lebih spesifik menggantikan "keluar" umum
-        end
-    end
-    if importance >= 2 then
-        task.defer(function() Watch.Flush(category, true) end)
-    end
-end
-
-local function formatEntry(e)
-    local srv = e.srv and (" srv " .. fmtClock(e.srv)) or ""
-    return string.format("[+%s%s] %s%s: %s", fmtClock(e.t), srv, e.important and "!! " or "", e.category, e.text)
-end
-
--- ---------- laporan ----------
-function Scanner.BuildWatchReport(reason)
-    local lines = {}
-    local function add(text) table.insert(lines, text) end
-    local srv = serverNow()
-
-    add("PASSIVE SCANNER " .. SCANNER_VERSION .. " - LAPORAN WATCH")
-    add("Dibuat: " .. os.date("%Y-%m-%d %H:%M:%S") .. " | pemicu: " .. tostring(reason) ..
-        " | status: " .. (Watch.Active and "AKTIF" or "BERHENTI"))
-    add("Durasi pantau: " .. fmtClock(os.clock() - Watch.Start) ..
-        " | umur server sekarang: " .. (srv and fmtClock(srv) or "?") ..
-        " | saat mulai pantau: " .. (Watch.SrvStart and fmtClock(Watch.SrvStart) or "?"))
-    add("PlaceId: " .. tostring(game.PlaceId) .. " | PlaceVersion: " .. tostring(game.PlaceVersion))
-    add("JobId: " .. tostring(game.JobId))
-    add(string.rep("=", 55))
-
-    local prev = Watch.Prev
-    if prev then
-        add("")
-        add("SESI SEBELUMNYA (dari file " .. WATCH_FILE .. ")")
-        add("    mulai: " .. prev.startText .. " | terakhir tercatat: " .. prev.lastText)
-        add("    durasi tercatat: " .. fmtClock(prev.duration) .. " | akhir: " .. prev.endText)
-        add("    umur server saat berakhir/terakhir tercatat: " .. tostring(prev.srv) .. " detik")
-        add("    PlaceId: " .. tostring(prev.place) .. " -> " .. tostring(game.PlaceId) ..
-            (tostring(prev.place) ~= tostring(game.PlaceId) and "  (BERBEDA: kamu dipindah ke place lain)" or "  (place sama)"))
-        add("    JobId sama dengan sesi ini: " .. (prev.job == tostring(game.JobId)
-            and "YA (server sama)" or "TIDAK (server berbeda)"))
-        add("    PlaceVersion: " .. tostring(prev.ver) .. " -> " .. tostring(game.PlaceVersion) ..
-            (tostring(prev.ver) ~= tostring(game.PlaceVersion) and "  (game di-update di antara dua sesi)" or ""))
-        if #prev.important > 0 then
-            add("    Peristiwa penting terakhir sesi lalu:")
-            for _, line in ipairs(prev.important) do add("      " .. line) end
-        end
-    end
-
-    add("")
-    add("PERISTIWA PENTING (" .. #Watch.Important .. ")")
-    if #Watch.Important == 0 then add("  (belum ada)") end
-    for _, e in ipairs(Watch.Important) do add("  " .. formatEntry(e)) end
-
-    local top = {}
-    for name, count in pairs(Watch.Counts) do
-        if count >= 5 then table.insert(top, {name, count}) end
-    end
-    table.sort(top, function(a, b) return a[2] > b[2] end)
-    if #top > 0 then
-        add("")
-        add("REMOTE PALING SERING DARI SERVER")
-        for i = 1, math.min(#top, 12) do
-            add("  " .. top[i][2] .. "x  " .. top[i][1])
-        end
-    end
-
-    add("")
-    local total = #Watch.Entries
-    local first = math.max(1, total - 249)
-    add("LINIMASA (" .. (total - first + 1) .. " dari " .. total .. " catatan)")
-    for i = first, total do add("  " .. formatEntry(Watch.Entries[i])) end
-
-    add("")
-    add("CARA BACA: bandingkan '+' (umur sesi) dan 'srv' (umur server) pada baris DISCONNECT.")
-    add("- '+' selalu sama di tiap kejadian -> timer per pemain. 'srv' selalu sama -> restart server terjadwal.")
-    add("- Banyak pemain keluar bersamaan, atau JobId berubah + PlaceVersion naik -> server ditutup/update, bukan kick.")
-    add("- Baris TELEPORT/PEMAIN 'LocalPlayer dihapus' = kamu dipindah/dikeluarkan server; bandingkan '+' dan 'srv' antar kejadian.")
-    add("- Remote/teks dengan kata kick/restart/sisa waktu sebelum keluar -> game memberi peringatan lebih dulu.")
-    return table.concat(lines, "\n")
-end
-
-function Watch.SaveFile(report)
-    if type(writefile) ~= "function" then return end
-    report = report or Scanner.BuildWatchReport("simpan otomatis")
-    local srv = serverNow()
-    local meta = string.format("WATCHMETA|start=%d|last=%d|job=%s|ver=%s|place=%s|srv0=%s|srv=%s|end=%s|disc=%s|discsess=%s|discsrv=%s|disckind=%s",
-        Watch.StartTime, os.time(), tostring(game.JobId), tostring(game.PlaceVersion), tostring(game.PlaceId),
-        tostring(Watch.SrvStart and math.floor(Watch.SrvStart) or "?"),
-        tostring(srv and math.floor(srv) or "?"),
-        Watch.EndedManual and "manual" or "tidak",
-        tostring(Watch.DiscTime or "-"),
-        tostring(Watch.DiscSess and math.floor(Watch.DiscSess) or "-"),
-        tostring(Watch.DiscSrv and math.floor(Watch.DiscSrv) or "-"),
-        tostring(Watch.DiscKind or "-"))
-    pcall(writefile, WATCH_FILE, meta .. "\n" .. sanitizeText(report))
-end
-
-function Watch.Flush(reason, force)
-    local now = os.clock()
-    if not force and (now - Watch.LastCopy) < 2 then return end
-    Watch.LastCopy = now
-    local report = Scanner.BuildWatchReport(reason)
-    Watch.SaveFile(report)
-    local copied, method = copyTextToClipboard(report)
-    Watch.Dirty = false
-    if copied then
-        addLog("[WATCH] Auto-salin ke clipboard (" .. tostring(reason) .. ") via " .. tostring(method) ..
-            " | " .. #report .. " karakter")
-    else
-        addLog("[WATCH] Auto-salin GAGAL: " .. tostring(method) .. ". Laporan tetap ada di file " .. WATCH_FILE)
-    end
-end
-
-function Scanner.GetCombinedReport()
-    local parts = {}
-    if Watch.Start > 0 then
-        table.insert(parts, Scanner.BuildWatchReport("COPY LOG"))
-    end
-    table.insert(parts, Scanner.LastReport or buildScanReport(0, 0))
-    return table.concat(parts, "\n\n" .. string.rep("=", 55) .. "\n\n")
-end
-
--- ---------- sesi sebelumnya ----------
-local function loadPrevious()
-    Watch.Prev = nil
-    if type(readfile) ~= "function" or type(isfile) ~= "function" then return end
-    local okE, exists = pcall(isfile, WATCH_FILE)
-    if not okE or not exists then return end
-    local okR, content = pcall(readfile, WATCH_FILE)
-    if not okR or type(content) ~= "string" or #content == 0 then return end
-    if type(writefile) == "function" then pcall(writefile, WATCH_PREV_FILE, content) end
-
-    local metaLine = content:match("^WATCHMETA|([^\r\n]*)")
-    if not metaLine then return end
-    local info = {}
-    for k, v in metaLine:gmatch("(%w+)=([^|]*)") do info[k] = v end
-    local startT, lastT = tonumber(info.start) or 0, tonumber(info.last) or 0
-
-    local important, seen = {}, {}
-    for line in content:gmatch("[^\r\n]+") do
-        local entry = line:match("^  (%[%+.*)$")
-        if entry and entry:find("!! ", 1, true) and not seen[entry] then
-            seen[entry] = true
-            table.insert(important, entry)
-        end
-    end
-    while #important > 12 do table.remove(important, 1) end
-
-    local discTime = tonumber(info.disc)
-    local duration = math.max(0, lastT - startT)
-    local endText = info["end"] == "manual" and "dihentikan manual"
-        or "TANPA STOP manual (kemungkinan terputus/keluar/kick)"
-    local srvText = info.srv or "?"
-    if discTime then
-        duration = tonumber(info.discsess) or math.max(0, discTime - startT)
-        local label = "KELUAR dari server"
-        if info.disckind == "TELEPORT" then
-            label = "DIPINDAHKAN via teleport"
-        elseif info.disckind == "DISCONNECT" then
-            label = "TERPUTUS/di-kick (ada dialog error)"
-        end
-        endText = label .. " pada " .. os.date("%Y-%m-%d %H:%M:%S", discTime) .. " (sesi berjalan " .. fmtClock(duration) .. ")"
-        srvText = info.discsrv or srvText
-        lastT = discTime
-    end
-    Watch.Prev = {
-        startText = os.date("%Y-%m-%d %H:%M:%S", startT),
-        lastText = os.date("%Y-%m-%d %H:%M:%S", lastT),
-        duration = duration,
-        endText = endText,
-        job = info.job or "?",
-        place = info.place or "?",
-        ver = info.ver or "?",
-        srv = srvText,
-        important = important,
-    }
-end
-
--- ---------- pengamat ----------
-local function hookRemote(remote)
-    if Watch.Hooked[remote] then return end
-    Watch.Hooked[remote] = true
-    local name = safeFullName(remote)
-    local ok, conn = pcall(function()
-        return remote.OnClientEvent:Connect(function(...)
-            if not Watch.Active then return end
-            local n = select("#", ...)
-            local args = {...}
-            local parts = {}
-            for i = 1, math.min(n, 5) do parts[i] = describe(args[i]) end
-            if n > 5 then table.insert(parts, "+" .. (n - 5) .. " argumen lagi") end
-            local text = table.concat(parts, ", ")
-            Watch.Counts[name] = (Watch.Counts[name] or 0) + 1
-            local hot = containsWarn(text) or containsWarn(remote.Name)
-            local pass, skipped
-            if hot then
-                pass, skipped = allow("remote!" .. name, 40, 5)
-            else
-                pass, skipped = allow("remote:" .. name, 3, 30)
-            end
-            if pass then
-                record("REMOTE", name .. "(" .. trim(text, 220) .. ")" .. skipNote(skipped), hot and 1 or 0)
-            end
-        end)
-    end)
-    if ok and conn then table.insert(Watch.Connections, conn) end
-end
-
-local function hookValue(obj)
-    if Watch.Hooked[obj] then return end
-    Watch.Hooked[obj] = true
-    local name = safeFullName(obj)
-    local timerLike = matchNameKey(obj.Name) ~= nil
-    if timerLike then
-        local okV, v = pcall(function() return obj.Value end)
-        if okV and allow("snapshot", 25, 1e9) then
-            record("SNAPSHOT", name .. " = " .. describe(v), 1)
-        end
-    end
-    local ok, conn = pcall(function()
-        return obj.Changed:Connect(function(value)
-            if not Watch.Active then return end
-            local pass, skipped
-            if timerLike then
-                pass, skipped = allow("value:" .. name, 5, 30)
-            else
-                pass, skipped = allow("value:" .. name, 3, 60)
-            end
-            if pass then
-                record("VALUE", name .. " = " .. trim(describe(value), 120) .. skipNote(skipped), timerLike and 1 or 0)
-            end
-        end)
-    end)
-    if ok and conn then table.insert(Watch.Connections, conn) end
-end
-
-local function hookAttrs(obj)
-    if Watch.HookedAttr[obj] then return end
-    Watch.HookedAttr[obj] = true
-    local name = safeFullName(obj)
-    pcall(function()
-        for attr, value in pairs(obj:GetAttributes()) do
-            if matchNameKey(attr) and allow("snapshot", 25, 1e9) then
-                record("SNAPSHOT", name .. "." .. tostring(attr) .. " = " .. describe(value), 1)
-            end
-        end
-    end)
-    local ok, conn = pcall(function()
-        return obj.AttributeChanged:Connect(function(attr)
-            if not Watch.Active then return end
-            local timerLike = matchNameKey(attr) ~= nil
-            local pass, skipped = allow("attr:" .. name .. "." .. tostring(attr),
-                timerLike and 5 or 3, timerLike and 30 or 60)
-            if pass then
-                record("ATTR", name .. "." .. tostring(attr) .. " = " ..
-                    trim(describe(obj:GetAttribute(attr)), 120) .. skipNote(skipped), timerLike and 1 or 0)
-            end
-        end)
-    end)
-    if ok and conn then table.insert(Watch.Connections, conn) end
-end
-
-local function hookInstance(obj, allValues)
-    if obj:IsA("RemoteEvent") then
-        hookRemote(obj)
-    elseif obj:IsA("ValueBase") then
-        if allValues or matchNameKey(obj.Name) then hookValue(obj) end
-    end
-end
-
-local function hookSweep(token)
-    local function service(name)
-        local ok, svc = pcall(function() return game:GetService(name) end)
-        return ok and svc or nil
-    end
-    local function alive() return Watch.Active and Watch.Token == token end
-
-    local deepRoots = {service("ReplicatedStorage"), service("ReplicatedFirst"), LocalPlayer}
-    for _, root in ipairs(deepRoots) do
-        if root then
-            hookAttrs(root)
-            pcall(function()
-                table.insert(Watch.Connections, root.DescendantAdded:Connect(function(obj)
-                    if Watch.Active then pcall(hookInstance, obj, true) end
-                end))
-            end)
-            local list = {}
-            pcall(function() list = root:GetDescendants() end)
-            for i, obj in ipairs(list) do
-                if not alive() then return end
-                pcall(hookInstance, obj, true)
-                if i <= 400 then pcall(hookAttrs, obj) end
-                if i % 300 == 0 then task.wait() end
-            end
-        end
-    end
-
-    local ws = service("Workspace")
-    if ws then
-        hookAttrs(ws)
-        local list = {}
-        pcall(function() list = ws:GetDescendants() end)
-        for i, obj in ipairs(list) do
-            if not alive() then return end
-            pcall(hookInstance, obj, false)
-            if i % 500 == 0 then task.wait() end
-        end
-    end
-    for _, name in ipairs({"Lighting", "Players"}) do
-        local svc = service(name)
-        if svc then hookAttrs(svc) end
-    end
-    if alive() then
-        record("MULAI", "Pengait selesai: " .. #Watch.Connections .. " koneksi aktif", 0)
-    end
-end
-
-local function checkText(obj, text)
-    if Watch.LastText[obj] == text then return end
-    Watch.LastText[obj] = text
-    local warn = containsWarn(text)
-    local clock = text:find("%d+:%d%d") ~= nil
-    if not (warn or clock) then return end
-    local name = safeFullName(obj)
-    local pass, skipped = allow("text:" .. name, warn and 8 or 3, warn and 30 or 60)
-    if pass then
-        local clean = text:gsub("%c", " ")
-        record("LAYAR", name .. ' -> "' .. trim(clean, 160) .. '"' .. skipNote(skipped), warn and 1 or 0)
-    end
-end
-
-local function textLoop(token)
-    while Watch.Active and Watch.Token == token do
-        local playerGui = LocalPlayer and LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if playerGui then
-            local list = {}
-            pcall(function() list = playerGui:GetDescendants() end)
-            for i, obj in ipairs(list) do
-                if not (Watch.Active and Watch.Token == token) then return end
-                if obj:IsA("TextLabel") or obj:IsA("TextButton") then
-                    local okV, visible = pcall(function() return obj.Visible end)
-                    if okV and visible and not (Scanner.Gui and obj:IsDescendantOf(Scanner.Gui)) then
-                        local okT, text = pcall(function() return obj.Text end)
-                        if okT and type(text) == "string" and #text > 0 and #text <= 200 then
-                            pcall(checkText, obj, text)
-                        end
-                    end
-                end
-                if i % 300 == 0 then task.wait() end
-            end
-        end
-        task.wait(3)
-    end
-end
-
-local function pingText()
-    local ok, v = pcall(function()
-        return game:GetService("Stats").Network.ServerStatsItem["Data Ping"]:GetValueString()
-    end)
-    return ok and tostring(v) or "?"
-end
-
-local function readPromptTexts()
-    local texts = {}
-    pcall(function()
-        local prompt = CoreGui:FindFirstChild("RobloxPromptGui")
-        local overlay = prompt and prompt:FindFirstChild("promptOverlay")
-        if overlay then
-            for _, obj in ipairs(overlay:GetDescendants()) do
-                if obj:IsA("TextLabel") and obj.Text ~= "" then table.insert(texts, obj.Text) end
-            end
-        end
-    end)
-    return table.concat(texts, " | ")
-end
-
-local function hookRobloxEvents()
-    local GuiService = game:GetService("GuiService")
-
-    pcall(function()
-        table.insert(Watch.Connections, GuiService.ErrorMessageChanged:Connect(function(message)
-            if not Watch.Active or not message or message == "" then return end
-            record("DISCONNECT", "Pesan error client: " .. trim(tostring(message), 300), 2)
-            task.spawn(function()
-                task.wait(0.5)
-                local prompt = readPromptTexts()
-                local codeText = ""
-                pcall(function() codeText = tostring(GuiService:GetErrorCode()) end)
-                if prompt ~= "" or codeText ~= "" then
-                    record("DISCONNECT", "Dialog: " .. trim(prompt, 300) .. " | ErrorCode(enum): " .. codeText, 2)
-                end
-            end)
-        end))
-    end)
-
-    pcall(function()
-        table.insert(Watch.Connections, LocalPlayer.Idled:Connect(function(seconds)
-            if allow("idled", 5, 60) then
-                record("IDLED", "Roblox menganggap pemain idle " .. formatSeconds(seconds) ..
-                    " (idle kick bawaan sekitar 20 menit)", 1)
-            end
-        end))
-    end)
-
-    pcall(function()
-        table.insert(Watch.Connections, LocalPlayer.OnTeleport:Connect(function(state, placeId)
-            record("TELEPORT", "OnTeleport state=" .. tostring(state) .. " placeId=" .. tostring(placeId), 2)
-        end))
-    end)
-    pcall(function()
-        local TeleportService = game:GetService("TeleportService")
-        table.insert(Watch.Connections, TeleportService.TeleportInitFailed:Connect(function(player, result, message)
-            record("TELEPORT", "TeleportInitFailed " .. tostring(result) .. " " .. trim(tostring(message), 150), 2)
-        end))
-    end)
-
-    pcall(function()
-        table.insert(Watch.Connections, Players.PlayerRemoving:Connect(function(player)
-            local now = os.clock()
-            table.insert(Watch.RecentLeaves, now)
-            local fresh = {}
-            for _, t in ipairs(Watch.RecentLeaves) do
-                if now - t <= 5 then table.insert(fresh, t) end
-            end
-            Watch.RecentLeaves = fresh
-            if player == LocalPlayer then
-                record("PEMAIN", "LocalPlayer dihapus dari Players (kamu keluar dari server)", 2)
-                return
-            end
-            local pass, skipped = allow("leave", 15, 10)
-            if pass then
-                record("PEMAIN", player.Name .. " keluar | sisa " .. math.max(0, #Players:GetPlayers() - 1) ..
-                    skipNote(skipped), 0)
-            end
-            if #fresh >= 3 and allow("massleave", 3, 60) then
-                record("PEMAIN", #fresh .. " pemain keluar dalam 5 detik: indikasi server ditutup/restart", 2)
-            end
-        end))
-    end)
-end
-
-local function heartbeatLoop(token)
-    local lastSave, lastCopy, ticks = os.clock(), os.clock(), 0
-    while Watch.Active and Watch.Token == token do
-        task.wait(1)
-        if not (Watch.Active and Watch.Token == token) then return end
-        ticks = ticks + 1
-        local now = os.clock()
-        if ticks % 60 == 0 then
-            record("HB", "sesi " .. fmtClock(now - Watch.Start) .. " | pemain " .. #Players:GetPlayers() ..
-                " | ping " .. pingText(), 0)
-        end
-        if now - lastSave >= 20 then
-            lastSave = now
-            Watch.SaveFile()
-        end
-        if now - lastCopy >= 60 then
-            lastCopy = now
-            if Watch.Dirty then Watch.Flush("berkala", false) end
-        end
-        if Scanner.RefreshStatus then pcall(Scanner.RefreshStatus) end
-    end
-end
-
-function Scanner.StartWatch()
-    if Watch.Active then return end
-    Watch.Token = Watch.Token + 1
-    local token = Watch.Token
-    Watch.Entries, Watch.Important, Watch.Connections = {}, {}, {}
-    Watch.Limiters, Watch.Counts, Watch.Hooked, Watch.HookedAttr = {}, {}, {}, {}
-    Watch.LastText = setmetatable({}, {__mode = "k"})
-    Watch.RecentLeaves = {}
-    Watch.EndedManual = false
-    Watch.DiscTime, Watch.DiscSess, Watch.DiscSrv = nil, nil, nil
-    Watch.Dirty = false
-    Watch.LastCopy = 0
-    Watch.Start = os.clock()
-    Watch.StartTime = os.time()
-    Watch.SrvStart = serverNow()
-    pcall(loadPrevious)
-    Watch.Active = true
-
-    record("MULAI", "Watch dimulai | JobId=" .. tostring(game.JobId) .. " PlaceVersion=" ..
-        tostring(game.PlaceVersion) .. " pemain=" .. #Players:GetPlayers(), 0)
-    if Watch.Prev then
-        record("MULAI", "Ada catatan sesi sebelumnya (durasi " .. fmtClock(Watch.Prev.duration) ..
-            ", " .. Watch.Prev.endText .. "); lihat bagian SESI SEBELUMNYA di laporan", 1)
-    end
-    -- Data yang dibawa dari place sebelumnya lewat teleport (kadang berisi alasan/asal perpindahan).
-    pcall(function()
-        local data = game:GetService("TeleportService"):GetLocalPlayerTeleportData()
-        if data ~= nil then
-            record("MULAI", "TeleportData dari place sebelumnya: " .. trim(describe(data), 300), 1)
-        end
-    end)
-    hookRobloxEvents()
-    task.spawn(function() pcall(hookSweep, token) end)
-    task.spawn(function() pcall(textLoop, token) end)
-    task.spawn(function() pcall(heartbeatLoop, token) end)
-    Watch.SaveFile()
-    if Scanner.OnWatchState then pcall(Scanner.OnWatchState, true) end
-    addLog("WATCH aktif. Hasil otomatis disalin ke clipboard saat ada disconnect/teleport, berkala tiap 60 dtk, dan saat dihentikan.")
-end
-
-function Scanner.StopWatch(reason)
-    if not Watch.Active then return end
-    record("BERHENTI", tostring(reason or "dihentikan manual"), 0)
-    Watch.EndedManual = true
-    Watch.Flush("watch dihentikan", true)
-    Watch.Active = false
-    Watch.Token = Watch.Token + 1
-    for _, conn in ipairs(Watch.Connections) do
-        pcall(function() conn:Disconnect() end)
-    end
-    Watch.Connections = {}
-    if Scanner.OnWatchState then pcall(Scanner.OnWatchState, false) end
-    addLog("WATCH dihentikan.")
-end
-
-
--- UI minimal: satu halaman SCANNER saja.
-local gui = Instance.new("ScreenGui")
-gui.Name = "PassiveScannerUI"
-gui.ResetOnSpawn = false
-gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-Scanner.Gui = gui
-
-local parent
-if type(gethui) == "function" then
-    pcall(function() parent = gethui() end)
-end
-if not parent then
-    parent = CoreGui
-end
-pcall(function() gui.Parent = parent end)
-if not gui.Parent then
-    gui.Parent = LocalPlayer:WaitForChild("PlayerGui")
-end
-
-local frame = Instance.new("Frame")
-frame.Name = "Main"
-frame.Size = UDim2.fromOffset(560, 410)
-frame.Position = UDim2.new(0.5, -280, 0.5, -205)
-frame.BackgroundColor3 = Color3.fromRGB(18, 20, 24)
-frame.BorderSizePixel = 0
-frame.Parent = gui
-Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
-
-local stroke = Instance.new("UIStroke")
-stroke.Color = Color3.fromRGB(65, 70, 80)
-stroke.Thickness = 1
-stroke.Parent = frame
-
-local title = Instance.new("TextLabel")
-title.Size = UDim2.new(1, -24, 0, 42)
-title.Position = UDim2.fromOffset(12, 5)
-title.BackgroundTransparency = 1
-title.Font = Enum.Font.GothamBold
-title.Text = "SCANNER  /  CLIENT DIAGNOSTIC  " .. SCANNER_VERSION
-title.TextColor3 = Color3.fromRGB(240, 242, 245)
-title.TextSize = 16
-title.TextXAlignment = Enum.TextXAlignment.Left
-title.Parent = frame
-
-local subtitle = Instance.new("TextLabel")
-subtitle.Size = UDim2.new(1, -24, 0, 25)
-subtitle.Position = UDim2.fromOffset(12, 43)
-subtitle.BackgroundTransparency = 1
-subtitle.Font = Enum.Font.Gotham
-subtitle.Text = "AUTO-COPY REPORT  •  Kick / Teleport / Timer auto-keluar"
-subtitle.TextColor3 = Color3.fromRGB(155, 163, 175)
-subtitle.TextSize = 11
-subtitle.TextXAlignment = Enum.TextXAlignment.Left
-subtitle.Parent = frame
-
-local function makeButton(text, x, width)
-    local b = Instance.new("TextButton")
-    b.Size = UDim2.fromOffset(width, 32)
-    b.Position = UDim2.fromOffset(x, 76)
-    b.BackgroundColor3 = Color3.fromRGB(42, 48, 59)
-    b.BorderSizePixel = 0
-    b.Font = Enum.Font.GothamSemibold
-    b.Text = text
-    b.TextColor3 = Color3.fromRGB(240, 242, 245)
-    b.TextSize = 11
-    b.Parent = frame
-    Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
-    return b
-end
-
-local scanButton = makeButton("MULAI SCAN", 12, 84)
-local watchButton = makeButton("WATCH", 102, 88)
-local copyButton = makeButton("COPY LOG", 196, 70)
-local dumpButton = makeButton("DUMP", 272, 56)
-local updateButton = makeButton("REFRESH", 334, 66)
-local clearButton = makeButton("CLEAR LOG", 406, 76)
-local closeButton = makeButton("TUTUP", 488, 56)
-
-local status = Instance.new("TextLabel")
-status.Size = UDim2.new(1, -236, 0, 22)
-status.Position = UDim2.fromOffset(12, 114)
-status.BackgroundTransparency = 1
-status.Font = Enum.Font.Gotham
-status.Text = "Status: Siap | " .. SCANNER_VERSION
-status.TextColor3 = Color3.fromRGB(120, 205, 150)
-status.TextSize = 11
-status.TextXAlignment = Enum.TextXAlignment.Left
-status.Parent = frame
-
--- Kotak nama script untuk tombol DUMP (cocok sebagian nama, tidak peka huruf besar/kecil).
-local dumpInput = Instance.new("TextBox")
-dumpInput.Name = "DumpInput"
-dumpInput.Size = UDim2.fromOffset(200, 24)
-dumpInput.Position = UDim2.fromOffset(348, 113)
-dumpInput.BackgroundColor3 = Color3.fromRGB(11, 13, 16)
-dumpInput.BorderSizePixel = 0
-dumpInput.Font = Enum.Font.Code
-dumpInput.PlaceholderText = "nama script, mis. CoreGuiWatch"
-dumpInput.PlaceholderColor3 = Color3.fromRGB(110, 118, 130)
-dumpInput.Text = ""
-dumpInput.TextColor3 = Color3.fromRGB(205, 212, 222)
-dumpInput.TextSize = 11
-dumpInput.ClearTextOnFocus = false
-dumpInput.Parent = frame
-Instance.new("UICorner", dumpInput).CornerRadius = UDim.new(0, 6)
-
-local logFrame = Instance.new("ScrollingFrame")
-logFrame.Name = "Logs"
-logFrame.Size = UDim2.new(1, -24, 1, -158)
-logFrame.Position = UDim2.fromOffset(12, 142)
-logFrame.BackgroundColor3 = Color3.fromRGB(11, 13, 16)
-logFrame.BorderSizePixel = 0
-logFrame.ScrollBarThickness = 5
-logFrame.CanvasSize = UDim2.new()
-logFrame.Parent = frame
-Instance.new("UICorner", logFrame).CornerRadius = UDim.new(0, 6)
-
-local logText = Instance.new("TextLabel")
-logText.Size = UDim2.new(1, -14, 0, 0)
-logText.Position = UDim2.fromOffset(7, 7)
-logText.BackgroundTransparency = 1
-logText.Font = Enum.Font.Code
-logText.Text = "Scanner siap.\nTekan MULAI SCAN untuk memeriksa script client."
-logText.TextColor3 = Color3.fromRGB(205, 212, 222)
-logText.TextSize = 11
-logText.TextXAlignment = Enum.TextXAlignment.Left
-logText.TextYAlignment = Enum.TextYAlignment.Top
-logText.TextWrapped = true
-logText.AutomaticSize = Enum.AutomaticSize.Y
-logText.Parent = logFrame
-
--- Kotak laporan untuk salin manual jika clipboard executor tidak berfungsi.
-local reportBox = Instance.new("TextBox")
-reportBox.Name = "ReportBox"
-reportBox.Size = UDim2.new(1, -24, 1, -158)
-reportBox.Position = UDim2.fromOffset(12, 142)
-reportBox.BackgroundColor3 = Color3.fromRGB(11, 13, 16)
-reportBox.BorderSizePixel = 0
-reportBox.TextColor3 = Color3.fromRGB(205, 212, 222)
-reportBox.Font = Enum.Font.Code
-reportBox.TextSize = 11
-reportBox.TextXAlignment = Enum.TextXAlignment.Left
-reportBox.TextYAlignment = Enum.TextYAlignment.Top
-reportBox.TextWrapped = true
-reportBox.MultiLine = true
-reportBox.ClearTextOnFocus = false
-reportBox.TextEditable = true -- agar teks bisa diblok/disalin manual
-reportBox.Visible = false
-reportBox.ZIndex = 5
-reportBox.Parent = frame
-Instance.new("UICorner", reportBox).CornerRadius = UDim.new(0, 6)
-
-local BOX_LIMIT = 15000 -- TextBox Roblox bisa gagal menampilkan teks yang terlalu panjang.
-
-local function saveTextFile(text, fileName)
-    if type(writefile) == "function" then
-        local ok = pcall(writefile, fileName, text)
-        if ok then
-            addLog("Teks lengkap juga disimpan ke file workspace executor: " .. fileName)
-        end
-    end
-end
-
-local function showTextBox(text, fileName)
-    text = sanitizeText(text)
-    saveTextFile(text, fileName)
-    if #text > BOX_LIMIT then
-        text = text:sub(1, BOX_LIMIT) .. "\n\n[... dipotong, teks lengkap ada di file " .. fileName .. " jika executor mendukung writefile ...]"
-    end
-    reportBox.Text = text
-    reportBox.Visible = true
-    addLog("Salin manual: tekan lama di kotak > Select All > Copy. Tekan COPY LOG lagi untuk menutup.")
-end
-
-local function showReportBox(report)
-    showTextBox(report, "PassiveScanner_report.txt")
-end
-
-local function refreshStatus()
-    if Scanner.Watch and Scanner.Watch.Active then
-        status.Text = "Status: WATCH AKTIF | catatan: " .. #Scanner.Watch.Entries ..
-            " | penting: " .. #Scanner.Watch.Important .. " | " .. SCANNER_VERSION
-        status.TextColor3 = Color3.fromRGB(120, 205, 150)
-    else
-        status.Text = Scanner.Running and "Status: Memindai..." or
-            ("Status: Selesai | Temuan: " .. #Scanner.Results .. " | " .. SCANNER_VERSION)
-    end
-end
-Scanner.RefreshStatus = refreshStatus
-
-local function refreshLog()
-    logText.Text = table.concat(Scanner.Logs, "\n")
-    task.defer(function()
-        logFrame.CanvasSize = UDim2.fromOffset(0, logText.AbsoluteSize.Y + 14)
-        logFrame.CanvasPosition = Vector2.new(0, math.max(0, logFrame.CanvasSize.Y.Offset))
-    end)
-    refreshStatus()
-end
-Scanner.RefreshLog = refreshLog
-
-table.insert(Scanner.Connections, scanButton.MouseButton1Click:Connect(function()
-    if Scanner.Running then return end
-    task.spawn(scan)
-end))
-
-table.insert(Scanner.Connections, copyButton.MouseButton1Click:Connect(function()
-    -- Klik kedua menutup kotak laporan manual.
-    if reportBox.Visible then
-        reportBox.Visible = false
-        return
-    end
-
-    local report = Scanner.GetCombinedReport()
-    local copied, method = copyTextToClipboard(report)
-    -- Selalu tampilkan kotak laporan: executor bisa melapor sukses padahal clipboard tidak terisi.
-    showReportBox(report)
-    if copied then
-        addLog("Perintah salin dijalankan via " .. method .. ". Jika paste kosong, salin manual dari kotak laporan.")
-        status.Text = "Status: SALIN DIJALANKAN | " .. SCANNER_VERSION
-        status.TextColor3 = Color3.fromRGB(120, 205, 150)
-    else
-        addLog("COPY GAGAL: " .. method)
-        status.Text = "Status: CLIPBOARD TIDAK DIDUKUNG | " .. SCANNER_VERSION
-        status.TextColor3 = Color3.fromRGB(235, 165, 105)
-    end
-end))
-
-table.insert(Scanner.Connections, updateButton.MouseButton1Click:Connect(function()
-    if Scanner.Running then
-        addLog("Refresh dibatalkan: scanner sedang memindai.")
-        return
-    end
-    addLog("Memeriksa versi terbaru dari GitHub...")
-    -- Parameter waktu menghindari cache CDN GitHub.
-    local ok, source = pcall(function()
-        return game:HttpGet(SCANNER_UPDATE_URL .. "?t=" .. os.time())
-    end)
-    if not ok or type(source) ~= "string" or #source == 0 then
-        addLog("Gagal mengambil file dari GitHub. Periksa URL RAW dan koneksi.")
-        return
-    end
-    local version = source:match('SCANNER_VERSION%s*=%s*["\']([^"\']+)["\']')
-    if not version then
-        addLog("File berhasil diambil, tetapi nomor versi tidak ditemukan. Update dibatalkan.")
-        return
-    end
-    addLog("Versi GitHub: " .. version .. " | Versi aktif: " .. SCANNER_VERSION)
-    if version == SCANNER_VERSION then
-        addLog("Scanner sudah menggunakan versi terbaru.")
-        return
-    end
-
-    -- Versi berbeda: kompilasi dulu, baru ganti scanner yang sedang berjalan.
-    local loader = type(loadstring) == "function" and loadstring or load
-    local fn, compileError = loader(source)
-    if not fn then
-        addLog("Update dibatalkan, file baru gagal dikompilasi: " .. tostring(compileError))
-        return
-    end
-    addLog("Memuat versi " .. version .. "...")
-    task.defer(function()
-        Scanner.Cleanup()
-        task.spawn(fn)
-    end)
-end))
-
--- DUMP: baca (hanya baca) source satu/beberapa script yang namanya cocok, lalu salin ke clipboard.
-local function dumpScripts(query)
-    local q = tostring(query or ""):match("^%s*(.-)%s*$"):lower()
-    local scripts = collectScripts()
-
-    if q == "" then
-        addLog("DUMP: isi nama script di kotak kanan atas (contoh: CoreGuiWatch), lalu tekan DUMP. Daftar script:")
-        for _, obj in ipairs(scripts) do
-            addLog(" - " .. safeFullName(obj))
-        end
-        return
-    end
-
-    local parts, seenSources, matched, duplicates = {}, {}, 0, 0
-    for _, obj in ipairs(scripts) do
-        local fullName = safeFullName(obj)
-        if fullName:lower():find(q, 1, true) then
-            matched = matched + 1
-            local source, sourceType = getSource(obj)
-            if not source then
-                table.insert(parts, "-- ===== " .. fullName .. " : " .. tostring(sourceType) .. " =====")
-            elseif seenSources[source] then
-                duplicates = duplicates + 1
-                table.insert(parts, "-- ===== " .. fullName .. " : salinan identik dari " .. seenSources[source] .. " (tidak diulang) =====")
-            else
-                seenSources[source] = fullName
-                table.insert(parts, string.format("-- ===== %s (%s, %s, %d karakter) =====\n%s",
-                    fullName, obj.ClassName, sourceType, #source, source))
-            end
-        end
-    end
-
-    if matched == 0 then
-        addLog("DUMP: tidak ada script yang namanya mengandung '" .. q .. "'. Kosongkan kotak lalu tekan DUMP untuk melihat daftar.")
-        return
-    end
-
-    local text = table.concat(parts, "\n\n")
-    local copied, method = copyTextToClipboard(text)
-    showTextBox(text, "PassiveScanner_dump.txt")
-    addLog("DUMP: " .. matched .. " script cocok (" .. duplicates .. " salinan identik), " .. #text .. " karakter.")
-    if copied then
-        addLog("Dump disalin via " .. method .. ". Jika paste kosong, salin dari kotak atau file PassiveScanner_dump.txt.")
-    else
-        addLog("Clipboard gagal: " .. method .. ". Salin manual dari kotak.")
-    end
-end
-
-table.insert(Scanner.Connections, dumpButton.MouseButton1Click:Connect(function()
-    if Scanner.Running then
-        addLog("DUMP dibatalkan: scanner sedang memindai.")
-        return
-    end
-    task.spawn(function()
-        local ok, err = pcall(dumpScripts, dumpInput.Text)
-        if not ok then addLog("DUMP error: " .. tostring(err)) end
-    end)
-end))
-
-Scanner.OnWatchState = function(active)
-    watchButton.Text = active and "STOP WATCH" or "WATCH"
-    watchButton.BackgroundColor3 = active and Color3.fromRGB(46, 92, 66) or Color3.fromRGB(42, 48, 59)
-    refreshStatus()
-end
-
-table.insert(Scanner.Connections, watchButton.MouseButton1Click:Connect(function()
-    if Scanner.Watch.Active then
-        Scanner.StopWatch("dihentikan manual")
-    else
-        task.spawn(Scanner.StartWatch)
-    end
-end))
-
-table.insert(Scanner.Connections, clearButton.MouseButton1Click:Connect(function()
-    Scanner.Logs = {}
-    Scanner.Results = {}
-    reportBox.Visible = false
-    addLog("Log dibersihkan.")
-end))
-
-table.insert(Scanner.Connections, closeButton.MouseButton1Click:Connect(function()
-    Scanner.Cleanup()
-end))
-
--- Pantau sinyal error client sebagai informasi tambahan, bukan penyebabnya.
--- v1.2.4: catat juga waktu sesi server saat pesan muncul, supaya interval auto-keluar bisa diketahui.
-pcall(function()
-    local GuiService = game:GetService("GuiService")
-    table.insert(Scanner.Connections, GuiService.ErrorMessageChanged:Connect(function(message)
-        if message and message ~= "" then
-            local okT, serverTime = pcall(function() return workspace.DistributedGameTime end)
-            local timeText = okT and formatSeconds(serverTime) or "tidak diketahui"
-            local line = "Sinyal error/disconnect client: " .. tostring(message) .. " | waktu sesi server: " .. timeText
-            addLog(line)
-            if type(writefile) == "function" then
-                pcall(writefile, "PassiveScanner_lastdisconnect.txt",
-                    os.date("%Y-%m-%d %H:%M:%S") .. "  " .. sanitizeText(line))
-            end
-        end
-    end))
 end)
 
-function Scanner.Cleanup()
-    Scanner.Running = false
-    pcall(Scanner.StopWatch, "scanner ditutup")
-    for _, connection in ipairs(Scanner.Connections) do
-        pcall(function() connection:Disconnect() end)
-    end
-    table.clear(Scanner.Connections)
-    if Scanner.Gui then pcall(function() Scanner.Gui:Destroy() end) end
-    if ENV.__PassiveScanner == Scanner then
-        ENV.__PassiveScanner = nil
-    end
+do
+    local getId = getthreadidentity or get_thread_identity or getidentity or (syn and syn.get_thread_identity)
+    if type(getId) == "function" then pcall(function() Session.Ident = getId() end) end
+    Session.Exec = coroutine.create(function(job)
+        while true do
+            local ok, err = pcall(job)
+            job = coroutine.yield(ok, err)
+        end
+    end)
 end
 
-addLog("Scanner aktif. Hanya satu halaman; mode pasif.")
-if AUTO_START_WATCH then
-    task.spawn(Scanner.StartWatch)
+---------------------------------------------------------------------
+-- SERVICES & MODULE GAME
+---------------------------------------------------------------------
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local VirtualUser = game:GetService("VirtualUser")
+local UserInputService = game:GetService("UserInputService")
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui
+local Shared, WorldRemotes, SetTileRemote
+local ItemDB, InventoryModule, NetOk, Net
+local GameGui, ParticlesOk, ParticlesModule, MenuModOk, MenuModule
+local RolesOk, RolesModule, SfxOk, SfxModule
+do
+    local deadline = os.clock() + 15
+    while not LocalPlayer and os.clock() < deadline do
+        task.wait(0.1)
+        LocalPlayer = Players.LocalPlayer
+    end
+    assert(LocalPlayer, "[n4th] LocalPlayer belum tersedia. Masuk ke game lalu execute ulang.")
+
+    local function requiredChild(parent, name)
+        Session.InitStep = parent:GetFullName() .. "/" .. name
+        local child = parent:FindFirstChild(name) or parent:WaitForChild(name, 15)
+        assert(child, "[n4th] Tidak menemukan " .. Session.InitStep .. " setelah 15 detik.")
+        return child
+    end
+    PlayerGui = requiredChild(LocalPlayer, "PlayerGui")
+    -- FIX: tunggu game benar-benar siap (GameReady + GameGui) sebelum memindai modul.
+    -- Sebelumnya pemindaian jalan saat game masih loading -> kadang gagal, kadang bisa.
+    do
+        if not game:IsLoaded() then
+            Session.InitStep = "menunggu game selesai dimuat"
+            pcall(function() game.Loaded:Wait() end)
+        end
+        Session.InitStep = "menunggu GameReady / GameGui"
+        local readyBy = os.clock() + 30
+        while alive() and os.clock() < readyBy do
+            if LocalPlayer:GetAttribute("GameReady") == true and PlayerGui:FindFirstChild("GameGui") then break end
+            task.wait(0.25)
+        end
+        task.wait(0.5) -- beri waktu modul client selesai ter-require
+    end
+    Shared = ReplicatedStorage:FindFirstChild("Shared") or ReplicatedStorage
+    GameGui = PlayerGui:FindFirstChild("GameGui")
+    Session.Modules = {}
+    local indexed, seen, loaded = {}, {}, {}
+    local function isModule(object)
+        local ok, yes = pcall(function() return object:IsA("ModuleScript") end)
+        return ok and yes
+    end
+    local function add(object)
+        if isModule(object) and not seen[object] then
+            seen[object] = true
+            indexed[#indexed + 1] = object
+        end
+    end
+    local function refreshIndex()
+        indexed, seen, loaded = {}, {}, {}
+        for _, root in ipairs({ ReplicatedStorage, PlayerGui, LocalPlayer:FindFirstChild("PlayerScripts") or false }) do
+            if root then
+                local ok, descendants = pcall(root.GetDescendants, root)
+                if ok and type(descendants) == "table" then for _, object in pairs(descendants) do add(object) end end
+            end
+        end
+        local used = {}
+        for _, api in ipairs({ getloadedmodules or false, getmodules or false }) do
+            if type(api) == "function" and not used[api] then
+                used[api] = true
+                local ok, objects = pcall(api)
+                if ok and type(objects) == "table" then
+                    for key, value in pairs(objects) do
+                        local object = isModule(value) and value or key
+                        add(object)
+                        if api == getloadedmodules and isModule(object) then loaded[object] = true end
+                    end
+                end
+            end
+        end
+    end
+    local function findModule(parent, name)
+        if parent then
+            local direct = parent:FindFirstChild(name)
+            if isModule(direct) then return direct end
+            local found
+            for _, child in ipairs(parent:GetDescendants()) do
+                if child.Name == name and isModule(child) then
+                    if found then return nil, "lebih dari satu modul bernama " .. name .. " di " .. parent:GetFullName() end
+                    found = child
+                end
+            end
+            if found then return found end
+        end
+        local found
+        for _, object in ipairs(indexed) do
+            if object.Name == name then
+                if found then return nil, "lebih dari satu modul bernama " .. name .. " dalam daftar client" end
+                found = object
+            end
+        end
+        return found
+    end
+    refreshIndex()
+    local function report()
+        local folders, names = {}, {}
+        for _, child in ipairs(ReplicatedStorage:GetChildren()) do
+            folders[#folders + 1] = child.Name .. ":" .. child.ClassName
+        end
+        for _, object in ipairs(indexed) do names[#names + 1] = object.Name end
+        table.sort(folders)
+        table.sort(names)
+        return ("Place=%s | Version=%s | ReplicatedStorage=%s | Modules=%d [%s] | loadedmodules=%s | getmodules=%s"):format(
+            tostring(game.PlaceId), tostring(game.PlaceVersion), table.concat(folders, ", "):sub(1, 900),
+            #indexed, table.concat(names, ", "):sub(1, 1400), type(getloadedmodules), type(getmodules))
+    end
+    local moduleDeadline = os.clock() + 30
+    local structuralNames = { "ItemDB", "Inventory", "Net", "WorldMenu", "Roles", "Sfx" }
+    local runtimeMatches, exportMatches, triedModules = {}, {}, {}
+    local lastGC, runtimeComplete, exportsComplete = -math.huge, false, false
+    Session.ModuleScan = { Tables = 0, Loaded = 0, Errors = 0 }
+    local function functions(value, names)
+        for _, name in ipairs(names) do if type(rawget(value, name)) ~= "function" then return false end end
+        return true
+    end
+    local function isItemDatabase(value)
+        local checked, entries, named, metadata, seeds, solids = 0, 0, 0, 0, 0, 0
+        for id, item in pairs(value) do
+            checked += 1
+            if type(id) == "number" and id >= 0 and id % 1 == 0 then
+                entries += 1
+                if type(item) == "table" and type(rawget(item, "name")) == "string" and rawget(item, "name") ~= "" then
+                    named += 1
+                    if type(rawget(item, "hits")) == "number" or type(rawget(item, "solid")) == "boolean" or rawget(item, "kind") == "seed" then metadata += 1 end
+                    if rawget(item, "kind") == "seed" then seeds += 1 end
+                    if rawget(item, "solid") == true then solids += 1 end
+                end
+            end
+            if checked >= 160 or entries >= 64 then break end
+        end
+        return entries >= 12 and named / entries >= 0.85 and metadata >= 8 and (seeds > 0 or solids >= 4)
+    end
+    local function matches(name, value)
+        if type(value) ~= "table" then return false end
+        if name == "ItemDB" then return isItemDatabase(value) end
+        if name == "Inventory" then
+            return rawget(value, "capacity") == nil and functions(value, { "new", "add", "remove", "count", "used", "room", "select" })
+        end
+        if name == "Net" then
+            return functions(value, { "call", "on", "worldTag" }) and type(rawget(value, "CALLS")) == "table"
+                and type(rawget(value, "EVENTS")) == "table" and type(rawget(value, "punch")) == "table"
+                and type(rawget(rawget(value, "punch"), "send")) == "function"
+        end
+        if name == "WorldMenu" then
+            return functions(value, { "mount", "isDown" }) and type(rawget(value, "SKINS")) == "table"
+                and type(rawget(value, "KEYS")) == "table" and type(rawget(value, "DEFAULT_SKIN")) == "number"
+        end
+        if name == "Roles" then return functions(value, { "isDeveloper", "isModerator", "isUndercover" }) end
+        if name == "Sfx" then return functions(value, { "play", "playAt", "loop" }) end
+        return false
+    end
+    local function rememberMatch(target, name, value, object)
+        local previous = target[name]
+        if not previous then
+            target[name] = { Value = value, Object = object, Candidates = { { Value = value, Object = object } } }
+        elseif not rawequal(previous.Value, value) then
+            previous.Ambiguous = true
+            for _, candidate in ipairs(previous.Candidates) do if rawequal(candidate.Value, value) then return end end
+            if #previous.Candidates < 16 then previous.Candidates[#previous.Candidates + 1] = { Value = value, Object = object }
+            else previous.Truncated = true end
+        end
+    end
+    local function definitionEquals(a, b, visited, work, depth)
+        if rawequal(a, b) then return true end
+        if type(a) ~= "table" or type(b) ~= "table" or depth > 12 then return false end
+        local paired = visited[a]
+        if paired and paired[b] then return true end
+        if not paired then paired = {}; visited[a] = paired end
+        paired[b] = true
+        for key, value in pairs(a) do
+            work[1] += 1
+            if work[1] > 200000 or not definitionEquals(value, rawget(b, key), visited, work, depth + 1) then return false end
+        end
+        for key in pairs(b) do if rawget(a, key) == nil then return false end end
+        return true
+    end
+    local function containsDatabase(a, b)
+        local visited, work, checked = {}, { 0 }, 0
+        for id, definition in pairs(b) do
+            if type(id) == "number" and id >= 0 and id % 1 == 0 then
+                if not definitionEquals(rawget(a, id), definition, visited, work, 0) then return false end
+                checked += 1
+                if checked % 512 == 0 then
+                    if not alive() or os.clock() >= moduleDeadline then return false end
+                    task.wait()
+                end
+            end
+        end
+        return true
+    end
+    local function resolveDatabase(match)
+        if match.Truncated then return nil end
+        -- Pilih hanya jika semua definisi kandidat lain tercakup dan identik.
+        -- Salinan tabel dan daftar subset yang koheren tidak dianggap konflik ID.
+        for _, candidate in ipairs(match.Candidates) do
+            local coherent = true
+            for _, other in ipairs(match.Candidates) do
+                if not containsDatabase(candidate.Value, other.Value) then coherent = false break end
+            end
+            if coherent then return candidate end
+        end
+    end
+    local function readUpvalues(fn)
+        for _, api in ipairs({ (debug and debug.getupvalues) or false, getupvalues or false }) do
+            if type(api) == "function" then
+                local ok, values = pcall(api, fn)
+                if ok and type(values) == "table" and next(values) then return values end
+            end
+        end
+        for _, api in ipairs({ (debug and debug.getupvalue) or false, getupvalue or false }) do
+            if type(api) == "function" then
+                local values = {}
+                for index = 1, 80 do
+                    local ok, first, second = pcall(api, fn, index)
+                    if not ok then break end
+                    if second ~= nil then values[index] = second else values[index] = first end
+                end
+                if next(values) then return values end
+            end
+        end
+        return {}
+    end
+    local function actionFunction(fn)
+        if fn == actionFunction then return false end
+        for _, api in ipairs({ (debug and debug.getconstants) or false, getconstants or false }) do
+            if type(api) == "function" then
+                local ok, values = pcall(api, fn)
+                if ok and type(values) == "table" then
+                    local tile, placed, flips, vending, crack = false, false, false, false, false
+                    for _, value in pairs(values) do
+                        if value == "tile" or value == "SetTile" then tile = true
+                        elseif value == "placedAt" then placed = true
+                        elseif value == "flips" then flips = true
+                        elseif value == "newCrack" or value == "HarvestProvider" then crack = true
+                        elseif type(value) == "string" and value:lower():find("empty", 1, true) and value:lower():find("vending", 1, true) then vending = true end
+                    end
+                    if (tile and placed and flips) or (vending and crack) then return true end
+                end
+            end
+        end
+        return false
+    end
+    local bindingTried, boundDatabase = false, nil
+    local function databaseFromActions()
+        if bindingTried then return boundDatabase end
+        bindingTried = true
+        if type(getconnections) ~= "function" then return nil end
+        local queue, seen, results = {}, {}, {}
+        local function push(value)
+            if (type(value) == "function" or type(value) == "table") and not seen[value] then
+                seen[value] = true
+                queue[#queue + 1] = value
+            end
+        end
+        local function inspectAction(fn, depth, visited)
+            if depth > 3 or visited[fn] then return end
+            visited[fn] = true
+            for _, value in pairs(readUpvalues(fn)) do
+                if type(value) == "table" then
+                    local ok, yes = pcall(isItemDatabase, value)
+                    if ok and yes then rememberMatch(results, "ItemDB", value) end
+                elseif type(value) == "function" then inspectAction(value, depth + 1, visited) end
+            end
+        end
+        for _, entry in ipairs({ { RunService, { "RenderStepped", "Heartbeat", "PreRender", "Stepped" } },
+            { UserInputService, { "InputBegan", "InputEnded", "TouchTap" } } }) do
+            for _, name in ipairs(entry[2]) do
+                local ok, signal = pcall(function() return entry[1][name] end)
+                if ok and signal then
+                    local got, connections = pcall(getconnections, signal)
+                    if got and type(connections) == "table" then
+                        for _, connection in pairs(connections) do
+                            local read, fn = pcall(Session.connectionFunction, connection)
+                            if read then push(fn) end
+                        end
+                    end
+                end
+            end
+        end
+        local index = 1
+        while index <= #queue and index <= 900 and alive() and os.clock() < moduleDeadline do
+            local value = queue[index]
+            index += 1
+            if type(value) == "function" then
+                if actionFunction(value) then inspectAction(value, 0, {}) end
+                for _, upvalue in pairs(readUpvalues(value)) do push(upvalue) end
+            elseif not isItemDatabase(value) then
+                for _, member in pairs(value) do if type(member) == "function" then push(member) end end
+            end
+            if index % 100 == 0 then task.wait() end
+        end
+        local found = results.ItemDB
+        if found then
+            local resolved = not found.Ambiguous and found or resolveDatabase(found)
+            if resolved then
+                boundDatabase = resolved.Value
+                Session.ModuleScan.DatabaseResolution = "upvalue fungsi punch/place pada koneksi game aktif"
+            end
+        end
+        return boundDatabase
+    end
+    local function inspectValue(target, value, object)
+        if type(value) ~= "table" then return end
+        for _, name in ipairs(structuralNames) do
+            local ok, yes = pcall(matches, name, value)
+            if ok and yes then rememberMatch(target, name, value, object) end
+        end
+    end
+    local filteredMatches, filteredTried = {}, false
+    local function scanFiltered()
+        if filteredTried then return end
+        filteredTried = true
+        Session.ModuleScan.FilterAt = os.clock()
+        local api = filtergc or filter_gc
+        if type(api) ~= "function" then return end
+        -- Filter native Arceus menghindari menyalin seluruh heap ke tabel Lua.
+        -- Hasil tetap divalidasi dan konflik database tetap diperiksa.
+        local filters = {
+            ItemDB = { 2, 4 }, Inventory = { "new", "add", "remove", "count", "used", "room", "select" },
+            Net = { "call", "on", "worldTag", "CALLS", "EVENTS", "punch" },
+            WorldMenu = { "mount", "isDown", "SKINS", "KEYS", "DEFAULT_SKIN" },
+            Roles = { "isDeveloper", "isModerator", "isUndercover" }, Sfx = { "play", "playAt", "loop" },
+        }
+        for _, name in ipairs(structuralNames) do
+            if not alive() or os.clock() >= moduleDeadline then break end
+            local ok, values = pcall(api, "table", { Keys = filters[name] }, false)
+            if ok and type(values) == "table" then
+                for _, value in pairs(values) do
+                    local valid, yes = pcall(matches, name, value)
+                    if valid and yes then rememberMatch(filteredMatches, name, value) end
+                end
+            else Session.ModuleScan.FilterError = tostring(values):sub(1, 160) end
+            task.wait()
+        end
+        Session.ModuleScan.NativeFiltered = true
+    end
+    local function scanRuntime(retry)
+        if runtimeComplete and not retry then return end
+        if os.clock() - lastGC < 3 or type(getgc) ~= "function" then return end
+        lastGC = os.clock()
+        local ok, objects = pcall(getgc, true)
+        if not ok or type(objects) ~= "table" then ok, objects = pcall(getgc) end
+        if not ok or type(objects) ~= "table" then return end
+        runtimeMatches = {}
+        runtimeComplete = true
+        local visited = 0
+        for _, value in pairs(objects) do
+            if not alive() or os.clock() >= moduleDeadline then runtimeComplete = false break end
+            if type(value) == "table" then
+                Session.ModuleScan.Tables += 1
+                inspectValue(runtimeMatches, value)
+            end
+            visited += 1
+            if visited % 1000 == 0 then task.wait() end
+        end
+        lastGC = os.clock()
+    end
+    local function clientModule(object)
+        -- Jangan membaca export module CoreGui/engine atau menjalankan modul yang belum dimuat.
+        local parent = object
+        for _ = 1, 40 do
+            if parent == ReplicatedStorage or parent == PlayerGui then return true end
+            if not parent then break end
+            parent = parent.Parent
+        end
+        return false
+    end
+    local function scanLoaded()
+        exportsComplete = true
+        for object in pairs(loaded) do
+            if not alive() or os.clock() >= moduleDeadline then exportsComplete = false break end
+            if not triedModules[object] and clientModule(object) then
+                triedModules[object] = true
+                Session.InitStep = "membaca export client " .. object:GetFullName()
+                local done, ok, value = false, false, nil
+                local worker = task.spawn(function()
+                    ok, value = pcall(require, object)
+                    done = true
+                end)
+                local untilTime = math.min(moduleDeadline, os.clock() + 1)
+                while alive() and not done and os.clock() < untilTime do task.wait(0.05) end
+                if done and ok then
+                    Session.ModuleScan.Loaded += 1
+                    inspectValue(exportMatches, value, object)
+                else
+                    Session.ModuleScan.Errors += 1
+                    Session.ModuleScan.LastError = object:GetFullName() .. ": " .. (done and tostring(value):sub(1, 180) or "batas waktu membaca export")
+                    if not done and task.cancel and worker then pcall(task.cancel, worker) end
+                end
+                task.wait()
+            end
+        end
+    end
+    local function structuralModule(name, retry)
+        if not table.find(structuralNames, name) then return nil end
+        -- filtergc hanya dipindai sekali pada versi lama. Saat retry, izinkan
+        -- pemindaian ulang berkala agar modul yang terlambat muncul bisa ditemukan.
+        if retry and os.clock() - (Session.ModuleScan.FilterAt or 0) > 3 then
+            filteredTried, filteredMatches = false, {}
+        end
+        scanFiltered()
+        local filtered = filteredMatches[name]
+        if filtered then
+            if not filtered.Ambiguous then return filtered.Value end
+            if name == "ItemDB" then
+                local resolved = resolveDatabase(filtered)
+                if resolved then return resolved.Value end
+                local bound = databaseFromActions()
+                if bound then return bound end
+            end
+        end
+        scanRuntime(retry)
+        local found = runtimeMatches[name]
+        if runtimeComplete and found and not found.Ambiguous then return found.Value, found.Object end
+        if runtimeComplete and found and name == "ItemDB" then
+            local resolved = resolveDatabase(found)
+            if resolved then
+                Session.ModuleScan.DatabaseResolution = "definisi identik/tercakup, kandidat=" .. #found.Candidates
+                return resolved.Value, resolved.Object
+            end
+        end
+        if name == "ItemDB" then
+            local value = databaseFromActions()
+            if value then return value end
+        end
+        scanLoaded()
+        found = exportMatches[name]
+        if exportsComplete and found then
+            if found.Ambiguous and name == "ItemDB" then
+                local resolved = resolveDatabase(found)
+                if resolved then return resolved.Value, resolved.Object end
+            end
+            if found.Ambiguous then return nil, nil, "beberapa export cocok dengan bentuk " .. name end
+            return found.Value, found.Object
+        end
+        if runtimeMatches[name] and runtimeMatches[name].Ambiguous then return nil, nil, "beberapa tabel runtime cocok dengan bentuk " .. name end
+    end
+    local function loadModule(parent, name, required)
+        Session.InitStep = "mencari modul " .. name
+        local object, reason = findModule(parent, name)
+        local value, shapedObject
+        if not object and not reason then value, shapedObject, reason = structuralModule(name) end
+        while not object and not reason and required and alive() and os.clock() < moduleDeadline do
+            if value then break end
+            -- Satu batas waktu bersama; tidak menunggu folder Shared yang bisa sudah dipindah.
+            if parent then parent:WaitForChild(name, math.min(1, moduleDeadline - os.clock()))
+            else task.wait(0.25) end
+            task.wait(0.1) -- child bernama sama bisa berupa Folder; jangan melakukan busy loop
+            refreshIndex()
+            object, reason = findModule(parent, name)
+            if not object and not reason then value, shapedObject, reason = structuralModule(name, true) end
+        end
+        if value then
+            Session.Modules[name] = shapedObject and shapedObject:GetFullName() or "runtime:" .. name
+            print("[n4th] " .. name .. " dikenali dari data: " .. Session.Modules[name])
+            return true, value, shapedObject
+        end
+        if object then
+            Session.InitStep = "memuat " .. object:GetFullName()
+            local ok, result = pcall(require, object)
+            if ok and type(result) == "table" then
+                Session.Modules[name] = object:GetFullName()
+                return true, result, object
+            end
+            reason = ok and "hasil require bukan tabel" or tostring(result)
+        end
+        local message = "[n4th] Modul " .. name .. ": " .. (reason or (required and "tidak ditemukan setelah pencarian 30 detik" or "tidak ditemukan"))
+        if required then
+            Session.BootstrapReport = report()
+            warn("[n4th] Struktur client: " .. Session.BootstrapReport)
+            warn(("[n4th] Pemindaian data: tabel=%d | export=%d | gagal=%d | terakhir=%s"):format(
+                Session.ModuleScan.Tables, Session.ModuleScan.Loaded, Session.ModuleScan.Errors, tostring(Session.ModuleScan.LastError)))
+            error(message .. ". Jalankan n4th-diagnose.lua untuk membaca struktur client terbaru.", 0)
+        end
+        warn(message .. " (opsional, lanjut memuat menu)")
+        return false, nil
+    end
+    function Session.findModule(name, parent)
+        refreshIndex()
+        return findModule(parent or Shared, name)
+    end
+    WorldRemotes = ReplicatedStorage:FindFirstChild("WorldRemotes")
+    SetTileRemote = WorldRemotes and WorldRemotes:FindFirstChild("SetTile")
+    -- FIX: ItemDB gagal ditemukan tidak lagi mematikan seluruh script (menu tetap muncul).
+    local okDB, _, itemDB, itemModule = pcall(loadModule, Shared, "ItemDB", true)
+    if okDB and type(itemDB) == "table" then
+        ItemDB = itemDB
+    else
+        Session.ItemDBMissing = true
+        warn("[n4th] ItemDB TIDAK ketemu (" .. tostring(_) .. "). Menu tetap dibuka, tapi fitur farming belum akan jalan. Tutup game, masuk lagi sampai benar-benar di dalam world, lalu execute ulang.")
+        ItemDB = {}
+    end
+    -- Modul yang terpisah folder tetap bisa dicari melalui indeks client.
+    Shared = (itemModule and itemModule.Parent) or Shared
+    local _, inventory = loadModule(Shared, "Inventory", false)
+    InventoryModule = inventory
+    NetOk, Net = loadModule(Shared, "Net", false)
+    ParticlesOk, ParticlesModule = loadModule(GameGui, "Particles", false)
+    local menuObject
+    MenuModOk, MenuModule, menuObject = loadModule(GameGui, "WorldMenu", false)
+    if not GameGui and menuObject then GameGui = menuObject.Parent end
+    RolesOk, RolesModule = loadModule(Shared, "Roles", false)
+    SfxOk, SfxModule = loadModule(Shared, "Sfx", false)
+    Session.InitStep = "modul game siap"
 end
+
+-- Metadata item bersifat tetap selama satu sesi. Salin hanya ID yang dipakai;
+-- membaca tabel lintas VM untuk setiap tile jauh lebih mahal daripada cache lokal.
+do
+    Session.ItemDBSource = ItemDB
+    ItemDB = setmetatable({}, { __index = function(cache, id)
+        local source = Session.ItemDBSource
+        if type(source) ~= "table" then return nil end
+        local item = source[id]
+        if type(item) ~= "table" then return item end
+        local copy = {}
+        for key, value in pairs(item) do copy[key] = value end
+        rawset(cache, id, copy)
+        return copy
+    end })
+end
+
+Session.InitStep = "WindUI"
+local WindUI
+do
+    -- File tag ini identik dengan release 1.6.66, tanpa redirect unduhan GitHub.
+    local urls = {
+        "https://raw.githubusercontent.com/Footagesus/WindUI/1.6.66/dist/main.lua",
+        "https://github.com/Footagesus/WindUI/releases/download/1.6.66/main.lua",
+    }
+
+    local function downloadWindUI()
+        local lastError = "respons kosong"
+        for attempt = 1, 2 do
+            for _, url in ipairs(urls) do
+                local ok, source = pcall(Session.download, url)
+                if not ok then
+                    lastError = tostring(source)
+                elseif type(source) ~= "string" or source:match("^%s*$") then
+                    lastError = "respons kosong"
+                elseif source:match("^%s*<") then
+                    lastError = "server mengirim HTML, bukan Lua (mungkin 504 Gateway Time-out)"
+                else
+                    local compiled, fn, compileError = pcall(loadstring, source, "WindUI")
+                    if compiled and type(fn) == "function" then return fn end
+                    lastError = tostring(compiled and compileError or fn)
+                end
+                warn("[n4th] Unduh WindUI gagal: " .. url .. " | " .. lastError)
+            end
+            if attempt < 2 then task.wait(1) end
+        end
+        error("[n4th] WindUI gagal diunduh setelah mencoba kedua URL: " .. lastError, 0)
+    end
+
+    -- Inisialisasi hanya sekali, setelah respons berhasil dikompilasi.
+    WindUI = downloadWindUI()()
+end
+Session.InitStep = "config dan referensi game"
+
+---------------------------------------------------------------------
+-- LOG SENJATA: Flamethrower & Fuel Pack
+-- Hanya MENCATAT (tidak mengirim apa pun ke server): paket keluar/masuk, perubahan stok, perubahan tile.
+---------------------------------------------------------------------
+Session.Version = "log-1.0"
+Session.Build = "2026-12-13-logsenjata-1"
+local Log = {
+    On = false, Filter = false, Incoming = true, Raw = false, Diff = true,
+    Lines = {}, Max = 600, Total = 0, T0 = os.clock(),
+    Rate = {}, Dropped = {}, Wrapped = {}, Listened = {},
+}
+
+local function ser(v, depth, seen)
+    depth = depth or 0
+    local t = typeof(v)
+    if t == "string" then
+        return ("%q"):format(#v > 60 and (v:sub(1, 60) .. "...") or v)
+    elseif t == "number" then
+        if v % 1 == 0 then return tostring(v) end
+        return ("%.3f"):format(v)
+    elseif t == "boolean" or t == "nil" then
+        return tostring(v)
+    elseif t == "table" then
+        if depth >= 3 then return "{...}" end
+        seen = seen or {}
+        if seen[v] then return "{siklus}" end
+        seen[v] = true
+        local parts, n = {}, 0
+        local isArr = rawget(v, 1) ~= nil
+        for k, val in pairs(v) do
+            n = n + 1
+            if n > 18 then parts[#parts + 1] = "..." break end
+            if isArr and type(k) == "number" then
+                parts[#parts + 1] = ser(val, depth + 1, seen)
+            else
+                parts[#parts + 1] = tostring(k) .. "=" .. ser(val, depth + 1, seen)
+            end
+        end
+        seen[v] = nil
+        return "{" .. table.concat(parts, ", ") .. "}"
+    elseif t == "Instance" then
+        local ok, s = pcall(function() return "<" .. v.ClassName .. ":" .. v.Name .. ">" end)
+        return ok and s or tostring(v)
+    end
+    return tostring(v)
+end
+
+local function packArgs(...)
+    local n = select("#", ...)
+    local out = {}
+    for i = 1, n do out[#out + 1] = ser((select(i, ...))) end
+    return table.concat(out, ", ")
+end
+
+local function itemLabel(id)
+    if type(id) ~= "number" then return tostring(id) end
+    local it = ItemDB[id]
+    return (it and it.name) and (it.name .. "#" .. id) or ("#" .. id)
+end
+
+-- ---------- referensi game: inventory, world, state pemain ----------
+local function isInventory(value)
+    if type(value) ~= "table" or type(rawget(value, "slots")) ~= "table"
+        or type(rawget(value, "capacity")) ~= "number" then return false end
+    if type(value.count) ~= "function" or type(value.remove) ~= "function"
+        or type(value.add) ~= "function" or type(value.used) ~= "function"
+        or type(value.select) ~= "function" or type(value.room) ~= "function" then return false end
+    for _, slot in pairs(rawget(value, "slots")) do
+        if type(slot) ~= "table" or type(slot.id) ~= "number" or type(slot.n) ~= "number" then return false end
+    end
+    return true
+end
+local function isWorld(v)
+    return type(rawget(v, "fg")) == "table" and type(rawget(v, "bg")) == "table"
+        and type(rawget(v, "w")) == "number" and type(rawget(v, "h")) == "number" and rawget(v, "spawn") ~= nil
+end
+local function isStateHolder(v)
+    local fn = rawget(v, "state")
+    if type(fn) ~= "function" then return false end
+    local ok, s = pcall(fn)
+    return ok and type(s) == "table" and type(s.x) == "number" and type(s.y) == "number"
+        and s.facing ~= nil and s.vx ~= nil
+end
+
+function Log.scan()
+    if Log.Scanning then return end
+    Log.Scanning = true
+    local ok, objs = pcall(getgc or function() error("getgc tidak ada") end, true)
+    if ok and type(objs) == "table" then
+        local n = 0
+        for _, v in pairs(objs) do
+            n = n + 1
+            if n % 4000 == 0 then task.wait() end
+            if type(v) == "table" then
+                if not Log.Inv then
+                    local okk, yes = pcall(isInventory, v)
+                    if okk and yes then Log.Inv = v end
+                end
+                if not Log.World then
+                    local okk, yes = pcall(isWorld, v)
+                    if okk and yes then Log.World = v end
+                end
+                if not Log.StateFn then
+                    local okk, yes = pcall(isStateHolder, v)
+                    if okk and yes then Log.StateFn = rawget(v, "state") end
+                end
+                if Log.Inv and Log.World and Log.StateFn then break end
+            end
+        end
+    end
+    Log.Scanning = false
+end
+
+local function playerState()
+    if not Log.StateFn then return nil end
+    local ok, s = pcall(Log.StateFn)
+    if ok and type(s) == "table" and type(s.x) == "number" then return s end
+end
+
+-- item yang sedang dipegang: coba beberapa nama field umum pada object inventory
+local HELD_KEYS = { "selected", "sel", "held", "active", "current", "cur", "slot", "selectedSlot", "hand", "equipped" }
+local function heldId()
+    local inv = Log.Inv
+    if not inv then return nil end
+    for _, k in ipairs(HELD_KEYS) do
+        local v = rawget(inv, k)
+        if type(v) == "number" then
+            local slot = inv.slots[v]
+            if slot and type(slot.id) == "number" then return slot.id end
+            if ItemDB[v] and ItemDB[v].name then return v end
+        elseif type(v) == "table" and type(v.id) == "number" then
+            return v.id
+        end
+    end
+    return nil
+end
+local function heldText()
+    local id = heldId()
+    return id and itemLabel(id) or "?"
+end
+local function isWeaponHeld()
+    local id = heldId()
+    if not id then return true end -- tidak terbaca: jangan sembunyikan apa pun
+    local it = ItemDB[id]
+    local name = it and it.name and it.name:lower() or ""
+    return name:find("flame", 1, true) ~= nil or name:find("fuel", 1, true) ~= nil
+end
+
+-- ---------- pencatat ----------
+local function addLine(dir, chan, text)
+    if not Log.On then return end
+    if Log.Filter and not isWeaponHeld() then return end
+    -- batasi spam: channel yang > 15 kali/detik dibisukan 8 detik
+    local now = os.clock()
+    local r = Log.Rate[chan]
+    if not r then r = { t = now, n = 0, mute = 0 }; Log.Rate[chan] = r end
+    if now < r.mute then Log.Dropped[chan] = (Log.Dropped[chan] or 0) + 1 return end
+    if now - r.t > 1 then r.t, r.n = now, 0 end
+    r.n = r.n + 1
+    if r.n > 15 then
+        r.mute = now + 8
+        text = text .. "  [channel ini terlalu ramai, dibisukan 8 detik]"
+    end
+    local s = playerState()
+    local pos = s and ("(%.1f,%.1f f=%s)"):format(s.x, s.y, tostring(s.facing)) or "(?)"
+    local line = ("%7.2f %-4s %-18s %s | pos%s | pegang=%s"):format(now - Log.T0, dir, chan, text, pos, heldText())
+    Log.Lines[#Log.Lines + 1] = line
+    Log.Total = Log.Total + 1
+    if #Log.Lines > Log.Max then table.remove(Log.Lines, 1) end
+end
+-- baris catatan tanpa filter/rate (info, hasil tombol)
+local function note(text)
+    Log.Lines[#Log.Lines + 1] = ("%7.2f INFO %s"):format(os.clock() - Log.T0, text)
+    Log.Total = Log.Total + 1
+    if #Log.Lines > Log.Max then table.remove(Log.Lines, 1) end
+    print("[n4th-log] " .. text)
+end
+
+-- ---------- hook paket keluar (Net.*.send, Net.call) ----------
+local function wrapFn(chan, owner, key)
+    local orig = rawget(owner, key)
+    if type(orig) ~= "function" or Log.Wrapped[orig] then return false end
+    Log.Wrapped[orig] = true
+    local function report(...)
+        if Log.On and alive() then pcall(addLine, "OUT", chan, packArgs(...)) end
+    end
+    if type(hookfunction) == "function" then
+        local old
+        local ok = pcall(function()
+            old = hookfunction(orig, function(...)
+                report(...)
+                return old(...)
+            end)
+        end)
+        if ok and type(old) == "function" then return true end
+    end
+    local ok = pcall(function()
+        owner[key] = function(...)
+            report(...)
+            return orig(...)
+        end
+    end)
+    return ok
+end
+
+function Log.hookNet()
+    if not (NetOk and type(Net) == "table") then note("Net tidak ditemukan: paket game tidak bisa dicatat") return end
+    local n = 0
+    for k, v in pairs(Net) do
+        if type(v) == "table" and type(rawget(v, "send")) == "function" then
+            if wrapFn("Net." .. tostring(k), v, "send") then n = n + 1 end
+        end
+    end
+    if type(rawget(Net, "call")) == "function" and wrapFn("Net.call", Net, "call") then n = n + 1 end
+    note(("hook paket keluar terpasang: %d"):format(n))
+end
+
+-- ---------- paket masuk (Net.on) ----------
+function Log.listen()
+    if not (NetOk and type(Net) == "table" and type(Net.on) == "function" and type(Net.EVENTS) == "table") then return end
+    local worldTag = function()
+        local w = Log.World
+        return w and rawget(w, "name") or ""
+    end
+    local n = 0
+    for name in pairs(Net.EVENTS) do
+        if not Log.Listened[name] then
+            Log.Listened[name] = true
+            local ok = pcall(Net.on, name, function(...)
+                if Log.On and Log.Incoming and alive() then pcall(addLine, "IN", tostring(name), packArgs(...)) end
+            end, worldTag)
+            if ok then n = n + 1 end
+        end
+    end
+    note(("listener paket masuk terpasang: %d"):format(n))
+end
+
+-- ---------- remote mentah (opsional) ----------
+function Log.hookRaw()
+    if Log.RawHooked then return end
+    if type(hookmetamethod) ~= "function" or type(getnamecallmethod) ~= "function" then
+        note("hookmetamethod tidak tersedia di executor ini") return
+    end
+    local old
+    local ok = pcall(function()
+        old = hookmetamethod(game, "__namecall", function(self, ...)
+            local m = getnamecallmethod()
+            if Log.On and Log.Raw and alive() and (m == "FireServer" or m == "InvokeServer") then
+                local args = packArgs(...)
+                local okn, nm = pcall(function() return self.Name end)
+                task.defer(addLine, "RAW", (okn and nm or "?") .. ":" .. m, args)
+            end
+            return old(self, ...)
+        end)
+    end)
+    Log.RawHooked = ok
+    note(ok and "hook remote mentah terpasang" or "hook remote mentah gagal")
+end
+
+-- ---------- perubahan stok & tile ----------
+local function invSnapshot()
+    local inv, snap = Log.Inv, {}
+    if not inv then return snap end
+    for _, slot in ipairs(inv.slots) do
+        if type(slot.id) == "number" and (slot.n or 0) > 0 then
+            snap[slot.id] = (snap[slot.id] or 0) + slot.n
+        end
+    end
+    return snap
+end
+local function tileSnapshot()
+    local w, s, snap = Log.World, playerState(), {}
+    if not (w and s) then return snap end
+    local cx, cy = math.floor(s.x), math.floor(s.y - 0.475)
+    for _, layer in ipairs({ "fg", "bg" }) do
+        local grid = rawget(w, layer)
+        for y = cy - 8, cy + 8 do
+            local row = grid and grid[y]
+            if row then
+                for x = cx - 8, cx + 8 do
+                    snap[layer .. ":" .. x .. "," .. y] = row[x] or 0
+                end
+            end
+        end
+    end
+    return snap
+end
+function Log.rebase()
+    Log.PrevInv, Log.PrevTile = invSnapshot(), tileSnapshot()
+end
+task.spawn(function()
+    while alive() do
+        task.wait(0.1)
+        if Log.On and Log.Diff then
+            local okk, err = pcall(function()
+                local inv = invSnapshot()
+                local prev = Log.PrevInv or inv
+                local ids = {}
+                for id in pairs(inv) do ids[id] = true end
+                for id in pairs(prev) do ids[id] = true end
+                for id in pairs(ids) do
+                    local a, b = prev[id] or 0, inv[id] or 0
+                    if a ~= b then addLine("STOK", itemLabel(id), ("%d -> %d (%+d)"):format(a, b, b - a)) end
+                end
+                Log.PrevInv = inv
+                local tiles = tileSnapshot()
+                local pt = Log.PrevTile or tiles
+                local c = 0
+                for key, id in pairs(tiles) do
+                    local old = pt[key]
+                    if old ~= nil and old ~= id then
+                        c = c + 1
+                        if c <= 12 then addLine("TILE", key, itemLabel(old) .. " -> " .. itemLabel(id)) end
+                    end
+                end
+                if c > 12 then addLine("TILE", "...", ("%d tile berubah sekaligus"):format(c)) end
+                Log.PrevTile = tiles
+            end)
+            if not okk then Log.DiffErr = tostring(err) end
+        end
+    end
+end)
+
+-- ---------- info (tombol) ----------
+function Log.infoItems()
+    local src = Session.ItemDBSource
+    local found = 0
+    if type(src) == "table" then
+        for id, it in pairs(src) do
+            if type(it) == "table" and type(it.name) == "string" then
+                local nm = it.name:lower()
+                if nm:find("flame", 1, true) or nm:find("fuel", 1, true) then
+                    found = found + 1
+                    local keys = {}
+                    for k, v in pairs(it) do keys[#keys + 1] = tostring(k) .. "=" .. ser(v, 2) end
+                    table.sort(keys)
+                    note(("ITEM #%s %s: %s"):format(tostring(id), it.name, table.concat(keys, ", ")))
+                end
+            end
+        end
+    end
+    if found == 0 then note("tidak ada item bernama flame/fuel di ItemDB") end
+end
+function Log.infoInv()
+    local inv = Log.Inv
+    if not inv then note("Inventory belum ketemu (tekan Cari ulang referensi)") return end
+    local keys = {}
+    for k, v in pairs(inv) do
+        if type(v) ~= "function" and k ~= "slots" then keys[#keys + 1] = tostring(k) .. "=" .. ser(v, 2) end
+    end
+    table.sort(keys)
+    note("INV field: " .. table.concat(keys, ", "))
+    note("INV pegang terbaca: " .. heldText())
+    local items = {}
+    for _, slot in ipairs(inv.slots) do
+        if type(slot.id) == "number" and (slot.n or 0) > 0 then items[#items + 1] = itemLabel(slot.id) .. "x" .. slot.n end
+    end
+    note("INV isi: " .. table.concat(items, ", "):sub(1, 600))
+end
+function Log.infoNet()
+    if not (NetOk and type(Net) == "table") then note("Net tidak ada") return end
+    local ch = {}
+    for k, v in pairs(Net) do
+        if type(v) == "table" and type(rawget(v, "send")) == "function" then ch[#ch + 1] = tostring(k) end
+    end
+    table.sort(ch)
+    note("Net pengirim: " .. table.concat(ch, ", "))
+    local ev = {}
+    if type(Net.EVENTS) == "table" then for k in pairs(Net.EVENTS) do ev[#ev + 1] = tostring(k) end end
+    table.sort(ev)
+    note("Net event masuk: " .. table.concat(ev, ", "))
+end
+
+-- ---------- UI: hanya satu tab ----------
+Session.InitStep = "membuat menu log"
+local Window = WindUI:CreateWindow({
+    Title = "n4th log",
+    Icon = "flame",
+    Author = "Log Flamethrower & Fuel Pack",
+    Folder = "n4thLog",
+    Size = UDim2.fromOffset(640, 380),
+    Theme = "Dark",
+    Transparent = true,
+    SideBarWidth = 150,
+    ToggleKey = Enum.KeyCode.Insert,
+})
+local Tab = Window:Tab({ Title = "Log Senjata", Icon = "flame" })
+
+local StatusP = Tab:Paragraph({ Title = "Status", Desc = "Log mati. Nyalakan 'Mulai log', pegang Flamethrower atau Fuel Pack, lalu pukul block." })
+local LogP = Tab:Paragraph({ Title = "Log terbaru", Desc = "-" })
+
+Tab:Toggle({
+    Title = "Mulai log",
+    Desc = "Catat paket keluar/masuk, stok, dan perubahan tile di sekitar karakter. Tidak mengirim apa pun ke server.",
+    Value = false,
+    Callback = function(on)
+        Log.On = on
+        if on then
+            Log.T0 = os.clock()
+            task.spawn(function()
+                if not (Log.Inv and Log.World and Log.StateFn) then Log.scan() end
+                Log.rebase()
+            end)
+        end
+    end,
+})
+Tab:Toggle({
+    Title = "Hanya saat pegang Flamethrower / Fuel Pack",
+    Desc = "Sembunyikan log kalau item yang dipegang bukan keduanya. Kalau item dipegang tidak terbaca, semua tetap dicatat.",
+    Value = false,
+    Callback = function(on) Log.Filter = on end,
+})
+Tab:Toggle({
+    Title = "Catat paket masuk dari server",
+    Desc = "Respon server (efek api, retak block, dll)",
+    Value = true,
+    Callback = function(on) Log.Incoming = on end,
+})
+Tab:Toggle({
+    Title = "Catat perubahan stok & tile",
+    Desc = "Selisih jumlah item di tas dan tile yang berubah di sekitar karakter (radius 8)",
+    Value = true,
+    Callback = function(on) Log.Diff = on if on then Log.rebase() end end,
+})
+Tab:Toggle({
+    Title = "Catat remote mentah (FireServer)",
+    Desc = "Cadangan kalau paket tidak muncul lewat Net. Bisa ramai.",
+    Value = false,
+    Callback = function(on) Log.Raw = on if on then Log.hookRaw() end end,
+})
+Tab:Button({ Title = "Info item Flamethrower / Fuel Pack", Desc = "Tulis semua data item dari ItemDB ke log",
+    Callback = function() pcall(Log.infoItems) end })
+Tab:Button({ Title = "Info Inventory dan item dipegang", Desc = "Lihat field inventory dan item yang terbaca sebagai dipegang",
+    Callback = function() pcall(Log.infoInv) end })
+Tab:Button({ Title = "Daftar paket Net", Desc = "Nama semua pengirim dan event Net",
+    Callback = function() pcall(Log.infoNet) end })
+Tab:Button({ Title = "Cari ulang referensi game", Desc = "Inventory, world, dan posisi pemain",
+    Callback = function()
+        Log.Inv, Log.World, Log.StateFn = nil, nil, nil
+        task.spawn(function()
+            Log.scan()
+            note(("referensi: inventory=%s world=%s posisi=%s"):format(
+                tostring(Log.Inv ~= nil), tostring(Log.World ~= nil), tostring(Log.StateFn ~= nil)))
+        end)
+    end })
+Tab:Button({ Title = "Simpan log ke file", Desc = "workspace/n4thLog/log_senjata.txt",
+    Callback = function()
+        local text = table.concat(Log.Lines, "\n")
+        local ok, err = pcall(function()
+            if type(makefolder) == "function" then pcall(makefolder, "n4thLog") end
+            writefile("n4thLog/log_senjata.txt", text)
+        end)
+        note(ok and ("log disimpan (%d baris) ke n4thLog/log_senjata.txt"):format(#Log.Lines) or ("gagal simpan: " .. tostring(err)))
+    end })
+Tab:Button({ Title = "Salin log ke clipboard", Desc = "Tempel di chat untuk dikirim",
+    Callback = function()
+        local ok = type(setclipboard) == "function" and pcall(setclipboard, table.concat(Log.Lines, "\n"))
+        note(ok and ("log disalin (%d baris)"):format(#Log.Lines) or "setclipboard tidak tersedia, pakai Simpan ke file")
+    end })
+Tab:Button({ Title = "Bersihkan log",
+    Callback = function() Log.Lines, Log.Total = {}, 0 Log.Rate, Log.Dropped = {}, {} end })
+
+task.spawn(function()
+    while alive() do
+        task.wait(0.5)
+        pcall(function()
+            local mute = {}
+            for ch, n in pairs(Log.Dropped) do mute[#mute + 1] = ch .. ":" .. n end
+            StatusP:SetDesc(("%s | baris: %d | pegang: %s | referensi inv=%s world=%s pos=%s%s%s"):format(
+                Log.On and "LOG JALAN" or "log mati", Log.Total, heldText(),
+                tostring(Log.Inv ~= nil), tostring(Log.World ~= nil), tostring(Log.StateFn ~= nil),
+                #mute > 0 and (" | dibuang karena ramai: " .. table.concat(mute, ", ")) or "",
+                Log.DiffErr and (" | error diff: " .. Log.DiffErr) or ""))
+            local from = math.max(1, #Log.Lines - 17)
+            local out = {}
+            for i = from, #Log.Lines do out[#out + 1] = Log.Lines[i] end
+            LogP:SetDesc(#out > 0 and table.concat(out, "\n") or "-")
+        end)
+    end
+end)
+
+-- ---------- pasang hook ----------
+task.spawn(function()
+    Log.scan()
+    pcall(Log.hookNet)
+    pcall(Log.listen)
+    note(("siap. referensi: inventory=%s world=%s posisi=%s"):format(
+        tostring(Log.Inv ~= nil), tostring(Log.World ~= nil), tostring(Log.StateFn ~= nil)))
+end)
+
+function Session.Cleanup()
+    Log.On = false
+    pcall(function() Window:Destroy() end)
+end
+Session.Ready = true
+Session.InitStep = "siap"
+print("[n4th-log] siap, build " .. Session.Build)
