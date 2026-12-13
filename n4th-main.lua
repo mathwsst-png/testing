@@ -654,12 +654,14 @@ Session.InitStep = "config dan referensi game"
 -- LOG SENJATA: Flamethrower & Fuel Pack
 -- Hanya MENCATAT (tidak mengirim apa pun ke server): paket keluar/masuk, perubahan stok, perubahan tile.
 ---------------------------------------------------------------------
-Session.Version = "log-1.0"
-Session.Build = "2026-12-13-logsenjata-1"
+Session.Version = "log-1.1"
+Session.Build = "2026-12-13-logsenjata-2"
 local Log = {
     On = false, Filter = false, Incoming = true, Raw = false, Diff = true,
     Lines = {}, Max = 600, Total = 0, T0 = os.clock(),
     Rate = {}, Dropped = {}, Wrapped = {}, Listened = {},
+    HideNoise = true, Wear = {},
+    Noise = { ["Net.move"] = true, ["SuperBroadcast"] = true },
 }
 
 local function ser(v, depth, seen)
@@ -704,10 +706,29 @@ local function packArgs(...)
     return table.concat(out, ", ")
 end
 
+local NAME_KEYS = { "name", "Name", "displayName", "DisplayName", "display_name", "title", "Title", "label", "Label", "itemName", "ItemName", "n", "nm", "dn" }
+local NAME_SKIP = { icon = true, image = true, texture = true, sound = true, sfx = true, desc = true, description = true, tip = true,
+    kind = true, type = true, category = true, rarity = true, tag = true, tags = true, anim = true, model = true, id = true }
+local function nameOf(it)
+    if type(it) == "string" and it ~= "" then return it end
+    if type(it) ~= "table" then return nil end
+    for _, k in ipairs(NAME_KEYS) do
+        local v = it[k]
+        if type(v) == "string" and v ~= "" then return v end
+    end
+    local best
+    for k, v in pairs(it) do
+        if type(v) == "string" and #v >= 2 and #v <= 40 and not v:find("rbxasset") and not v:find("://")
+            and v:find("%a") and not NAME_SKIP[tostring(k):lower()] then
+            if not best or tostring(k) < best.k then best = { k = tostring(k), v = v } end
+        end
+    end
+    return best and best.v
+end
 local function itemLabel(id)
     if type(id) ~= "number" then return tostring(id) end
-    local it = ItemDB[id]
-    return (it and it.name) and (it.name .. "#" .. id) or ("#" .. id)
+    local nm = nameOf(ItemDB[id])
+    return nm and (nm .. "#" .. id) or ("#" .. id)
 end
 
 -- ---------- referensi game: inventory, world, state pemain ----------
@@ -777,9 +798,11 @@ local function heldId()
     for _, k in ipairs(HELD_KEYS) do
         local v = rawget(inv, k)
         if type(v) == "number" then
+            for _, slot in pairs(inv.slots) do
+                if type(slot) == "table" and slot.id == v then return v end -- selected = ID item
+            end
             local slot = inv.slots[v]
-            if slot and type(slot.id) == "number" then return slot.id end
-            if ItemDB[v] and ItemDB[v].name then return v end
+            if slot and type(slot.id) == "number" then return slot.id end -- selected = nomor slot
         elseif type(v) == "table" and type(v.id) == "number" then
             return v.id
         end
@@ -788,19 +811,31 @@ local function heldId()
 end
 local function heldText()
     local id = heldId()
-    return id and itemLabel(id) or "?"
+    local t = "sel=" .. (id and itemLabel(id) or "?")
+    local w = Log.Wear
+    if w and (w.hand or w.back) then
+        t = t .. " hand=" .. (w.hand and itemLabel(w.hand) or "-") .. " back=" .. (w.back and itemLabel(w.back) or "-")
+    end
+    return t
 end
 local function isWeaponHeld()
-    local id = heldId()
-    if not id then return true end -- tidak terbaca: jangan sembunyikan apa pun
-    local it = ItemDB[id]
-    local name = it and it.name and it.name:lower() or ""
-    return name:find("flame", 1, true) ~= nil or name:find("fuel", 1, true) ~= nil
+    local ids = { heldId(), Log.Wear and Log.Wear.hand, Log.Wear and Log.Wear.back }
+    local known = false
+    for _, id in ipairs(ids) do
+        local nm = id and nameOf(ItemDB[id])
+        if nm then
+            known = true
+            nm = nm:lower()
+            if nm:find("flame", 1, true) or nm:find("fuel", 1, true) then return true end
+        end
+    end
+    return not known -- nama tidak terbaca: jangan sembunyikan apa pun
 end
 
 -- ---------- pencatat ----------
 local function addLine(dir, chan, text)
     if not Log.On then return end
+    if Log.HideNoise and Log.Noise[chan] then return end
     if Log.Filter and not isWeaponHeld() then return end
     -- batasi spam: channel yang > 15 kali/detik dibisukan 8 detik
     local now = os.clock()
@@ -834,6 +869,12 @@ local function wrapFn(chan, owner, key)
     if type(orig) ~= "function" or Log.Wrapped[orig] then return false end
     Log.Wrapped[orig] = true
     local function report(...)
+        if chan == "Net.wear" then -- selalu catat apa yang dipakai di tangan/punggung
+            local t = ...
+            if type(t) == "table" then
+                Log.Wear = { hand = rawget(t, "hand"), back = rawget(t, "back"), head = rawget(t, "head"), body = rawget(t, "body") }
+            end
+        end
         if Log.On and alive() then pcall(addLine, "OUT", chan, packArgs(...)) end
     end
     if type(hookfunction) == "function" then
@@ -976,22 +1017,35 @@ end)
 -- ---------- info (tombol) ----------
 function Log.infoItems()
     local src = Session.ItemDBSource
-    local found = 0
+    local total, found = 0, 0
+    local function dump(id, it, why)
+        local keys = {}
+        for k, v in pairs(it) do keys[#keys + 1] = tostring(k) .. "=" .. ser(v, 2) end
+        table.sort(keys)
+        note(("ITEM #%s %s [%s]: %s"):format(tostring(id), tostring(nameOf(it)), why, table.concat(keys, ", ")))
+    end
     if type(src) == "table" then
         for id, it in pairs(src) do
-            if type(it) == "table" and type(it.name) == "string" then
-                local nm = it.name:lower()
+            total = total + 1
+            if type(it) == "table" then
+                local nm = nameOf(it)
+                nm = nm and nm:lower() or ""
                 if nm:find("flame", 1, true) or nm:find("fuel", 1, true) then
                     found = found + 1
-                    local keys = {}
-                    for k, v in pairs(it) do keys[#keys + 1] = tostring(k) .. "=" .. ser(v, 2) end
-                    table.sort(keys)
-                    note(("ITEM #%s %s: %s"):format(tostring(id), it.name, table.concat(keys, ", ")))
+                    dump(id, it, "cocok nama")
                 end
             end
         end
     end
-    if found == 0 then note("tidak ada item bernama flame/fuel di ItemDB") end
+    -- item yang terbukti dipakai (dari paket Net.wear) dan item terpilih di tas, apa pun namanya
+    local ids = {}
+    local w = Log.Wear or {}
+    for _, id in ipairs({ w.hand, w.back, heldId() }) do if id then ids[id] = true end end
+    for id in pairs(ids) do
+        local it = src and src[id]
+        if type(it) == "table" then dump(id, it, "dipakai/dipegang") else note(("ITEM #%s tidak ada di ItemDB (entri total %d)"):format(tostring(id), total)) end
+    end
+    if found == 0 then note(("tidak ada item bernama flame/fuel (ItemDB berisi %d entri)"):format(total)) end
 end
 function Log.infoInv()
     local inv = Log.Inv
@@ -1055,6 +1109,12 @@ Tab:Toggle({
             end)
         end
     end,
+})
+Tab:Toggle({
+    Title = "Sembunyikan Net.move dan broadcast chat",
+    Desc = "Net.move terkirim tiap detik dan membuat log penuh. Matikan kalau mau lihat semuanya.",
+    Value = true,
+    Callback = function(on) Log.HideNoise = on end,
 })
 Tab:Toggle({
     Title = "Hanya saat pegang Flamethrower / Fuel Pack",
