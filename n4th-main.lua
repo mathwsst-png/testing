@@ -654,8 +654,8 @@ Session.InitStep = "config dan referensi game"
 -- LOG SENJATA: Flamethrower & Fuel Pack
 -- Hanya MENCATAT (tidak mengirim apa pun ke server): paket keluar/masuk, perubahan stok, perubahan tile.
 ---------------------------------------------------------------------
-Session.Version = "log-1.1"
-Session.Build = "2026-12-13-logsenjata-2"
+Session.Version = "log-1.2"
+Session.Build = "2026-12-13-logsenjata-3"
 local Log = {
     On = false, Filter = false, Incoming = true, Raw = false, Diff = true,
     Lines = {}, Max = 600, Total = 0, T0 = os.clock(),
@@ -1077,6 +1077,34 @@ function Log.infoNet()
     note("Net event masuk: " .. table.concat(ev, ", "))
 end
 
+-- ---------- refresh dari GitHub ----------
+local REFRESH_URL = "https://raw.githubusercontent.com/mathwsst-png/testing/main/n4th-main.lua"
+local function remoteSource()
+    -- ?t= supaya tidak terbawa cache lama
+    local ok, src = pcall(Session.download, REFRESH_URL .. "?t=" .. tostring(os.time()))
+    if not ok then return nil, tostring(src) end
+    return src
+end
+local function buildOf(src)
+    local last
+    for b in src:gmatch('Session%.Build%s*=%s*"([^"]+)"') do last = b end
+    return last
+end
+function Log.refresh()
+    note("refresh: mengunduh n4th-main.lua dari GitHub...")
+    local src, err = remoteSource()
+    if not src then note("refresh GAGAL unduh: " .. tostring(err) .. " (script sekarang tetap jalan)") return end
+    local remoteBuild = buildOf(src)
+    if remoteBuild == Session.Build then
+        note("sudah versi terbaru (" .. tostring(Session.Build) .. ")")
+        return
+    end
+    local fn, cerr = loadstring(src, "n4th-main")
+    if type(fn) ~= "function" then note("refresh GAGAL compile: " .. tostring(cerr) .. " (script sekarang tetap jalan)") return end
+    note(("update ditemukan: %s -> %s, memuat ulang..."):format(tostring(Session.Build), tostring(remoteBuild)))
+    task.defer(fn) -- skrip baru menutup menu lama sendiri
+end
+
 -- ---------- UI: hanya satu tab ----------
 Session.InitStep = "membuat menu log"
 local Window = WindUI:CreateWindow({
@@ -1092,6 +1120,11 @@ local Window = WindUI:CreateWindow({
 })
 local Tab = Window:Tab({ Title = "Log Senjata", Icon = "flame" })
 
+Tab:Button({
+    Title = "Refresh (update terbaru)",
+    Desc = "Unduh n4th-main.lua terbaru dari GitHub. Kalau versinya beda, script dimuat ulang otomatis. Kalau unduhan gagal, script yang sekarang tetap jalan.",
+    Callback = function() task.spawn(Log.refresh) end,
+})
 local StatusP = Tab:Paragraph({ Title = "Status", Desc = "Log mati. Nyalakan 'Mulai log', pegang Flamethrower atau Fuel Pack, lalu pukul block." })
 local LogP = Tab:Paragraph({ Title = "Log terbaru", Desc = "-" })
 
@@ -1198,6 +1231,10 @@ task.spawn(function()
     pcall(Log.listen)
     note(("siap. referensi: inventory=%s world=%s posisi=%s"):format(
         tostring(Log.Inv ~= nil), tostring(Log.World ~= nil), tostring(Log.StateFn ~= nil)))
+    -- cek diam-diam: hanya memberi tahu, tidak memuat ulang sendiri
+    local src = remoteSource()
+    local rb = src and buildOf(src)
+    if rb and rb ~= Session.Build then note(("ada versi baru di GitHub (%s). Tekan Refresh."):format(rb)) end
 end)
 
 function Session.Cleanup()
