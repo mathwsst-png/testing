@@ -4,7 +4,7 @@
 -- remote keluar (butuh hookmetamethod) & event masuk. Log dikirim ke saya untuk dibuat auto-nya.
 local G = (getgenv and getgenv()) or _G
 if G.__n4thSurgery and G.__n4thSurgery.Cleanup then pcall(G.__n4thSurgery.Cleanup) end
-local S = { Wide = true, Conns = {}, Log = {}, Alive = true, Start = os.clock(), PressN = 0, Texts = {}, Active = false, LastPress = -99 }
+local S = { Version = "v4", Build = "2026-12-14-dump-surgery", Wide = true, Conns = {}, Log = {}, Alive = true, Start = os.clock(), PressN = 0, Texts = {}, Active = false, LastPress = -99 }
 G.__n4thSurgery = S
 
 local Players = game:GetService("Players")
@@ -503,12 +503,12 @@ local function loadWindUI()
 end
 local okUI, WindUI = pcall(loadWindUI)
 S.StatusText = function()
-    return ("Layar surgery: %s | Hook remote: %s | Clipboard: %s | Baris log: %d | Tekan: %d"):format(
+    return ("Versi: " .. S.Version .. " | Layar surgery: %s | Hook remote: %s | Clipboard: %s | Baris log: %d | Tekan: %d"):format(
         S.Active and "YA" or "tidak", S.HookOK and "ya" or "TIDAK", clip and "ya" or "TIDAK", #S.Log, S.PressN)
 end
 if okUI and WindUI then
     S.Window = WindUI:CreateWindow({
-        Title = "n4th Surgery", Icon = "stethoscope", Author = "Detektor Surg-E v1",
+        Title = "n4th Surgery", Icon = "stethoscope", Author = "Surg-E " .. S.Version,
         Folder = "n4thSurgery", Size = UDim2.fromOffset(520, 340), Theme = "Dark",
         ToggleKey = Enum.KeyCode.Insert,
     })
@@ -560,5 +560,5 @@ if okUI and WindUI then
         end
     end)
 end
-add("Detektor aktif. Lakukan Surg-E manual, satu alat satu tekan.")
-print("[n4th Surgery] detektor aktif; menu: Insert")
+add(("n4th Surgery %s (%s) aktif. Lakukan Surg-E manual, satu alat satu tekan."):format(S.Version, S.Build))
+print("[n4th Surgery] " .. S.Version .. " aktif; menu: Insert")
