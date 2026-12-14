@@ -4,7 +4,7 @@
 -- remote keluar (butuh hookmetamethod) & event masuk. Log dikirim ke saya untuk dibuat auto-nya.
 local G = (getgenv and getgenv()) or _G
 if G.__n4thSurgery and G.__n4thSurgery.Cleanup then pcall(G.__n4thSurgery.Cleanup) end
-local S = { Conns = {}, Log = {}, Alive = true, Start = os.clock(), PressN = 0, Texts = {}, Active = false, LastPress = -99 }
+local S = { Wide = true, Conns = {}, Log = {}, Alive = true, Start = os.clock(), PressN = 0, Texts = {}, Active = false, LastPress = -99 }
 G.__n4thSurgery = S
 
 local Players = game:GetService("Players")
@@ -42,6 +42,13 @@ local function ser(v, d)
         return "{" .. table.concat(out, ", ") .. "}"
     end
     if t == "Instance" then return "<" .. v.ClassName .. " " .. v.Name .. ">" end
+    if t == "buffer" then
+        local ok, str = pcall(function() return buffer.tostring(v) end)
+        if ok then
+            local hex = str:sub(1, 48):gsub(".", function(c) return ("%02x"):format(c:byte()) end)
+            return ("buf[%d]=%s%s"):format(#str, hex, #str > 48 and "…" or "")
+        end
+    end
     return tostring(v)
 end
 
@@ -83,6 +90,12 @@ local function scan()
             now[o] = t
         end
     end
+    do -- dari dump: layar ada di PlayerGui.MenuGui.Surgery
+        local sf = pg:FindFirstChild("Surgery", true)
+        if sf and sf:IsA("GuiObject") and visible(sf) then any = true end
+    end
+    S.Real = any -- deteksi asli (dipakai Auto); mode lebar hanya untuk pencatatan
+    if S.Wide then any = true end
     if any ~= S.Active then
         S.Active = any
         add(any and "=== LAYAR SURGERY TERDETEKSI ===" or "=== layar surgery hilang ===")
@@ -90,12 +103,14 @@ local function scan()
     end
     if not S.Active then return end
     for o, t in pairs(now) do
-        if S.Texts[o] ~= t then
+        S.Chg = S.Chg or {}
+        if S.Texts[o] ~= t and (S.Chg[o] or 0) < 4 then
+            S.Chg[o] = (S.Chg[o] or 0) + 1
             add(("TEKS %s: %s%s"):format(path(o), S.Texts[o] and ('"' .. S.Texts[o] .. '" -> ') or "baru ", '"' .. t .. '"'))
         end
     end
     for o, t in pairs(S.Texts) do
-        if now[o] == nil then add(("TEKS hilang %s: \"%s\""):format(path(o), t)) end
+        if now[o] == nil and (S.Chg and (S.Chg[o] or 0) < 4) then add(("TEKS hilang %s: \"%s\""):format(path(o), t)) end
     end
     S.Texts = now
 end
@@ -138,6 +153,19 @@ local function onPress(input)
 end
 
 -- ===== remote =====
+local Rate = {}
+local function noisy(name)
+    local r = Rate[name]
+    local now = os.clock()
+    if not r then r = { t0 = now, n = 0, muted = false } Rate[name] = r end
+    if now - r.t0 > 10 then
+        r.muted = r.n > 8
+        r.t0, r.n = now, 0
+        if r.muted and not r.told then r.told = true add("NOISE diabaikan (>8 panggilan/10 dtk): " .. name) end
+    end
+    r.n += 1
+    return r.muted or (r.n > 8 and now - r.t0 < 10 and r.n > 12)
+end
 local function tag() return (os.clock() - S.LastPress < 1.5) and (" <-tekan#" .. tostring(S.LastPressId)) or "" end
 S.HookOK = false
 if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" then
@@ -148,6 +176,7 @@ if type(hookmetamethod) == "function" and type(getnamecallmethod) == "function" 
             if S.Alive and (m == "FireServer" or m == "InvokeServer") and typeof(self) == "Instance" then
                 local args = table.pack(...)
                 task.defer(function()
+                    if noisy(self.Name) then return end
                     local parts = {}
                     for i = 1, args.n do parts[i] = ser(args[i]) end
                     add(("REMOTE OUT %s:%s(%s)%s"):format(self:GetFullName(), m, table.concat(parts, ", "), tag()))
@@ -161,6 +190,7 @@ end
 local function watchRemote(r)
     if r:IsA("RemoteEvent") then
         conn(r.OnClientEvent:Connect(function(...)
+            if noisy("IN:" .. r.Name) then return end
             local args, parts = table.pack(...), {}
             for i = 1, args.n do parts[i] = ser(args[i]) end
             add(("REMOTE IN  %s(%s)%s"):format(r:GetFullName(), table.concat(parts, ", "), tag()))
@@ -183,6 +213,30 @@ local function dumpGui()
         end
     end
     add("--- selesai dump ---")
+end
+
+local function dumpSurgery()
+    local pg = LP:FindFirstChildOfClass("PlayerGui")
+    local root = pg and pg:FindFirstChild("Surgery", true)
+    if not root then add("DUMP SURGERY: frame 'Surgery' tidak ditemukan di PlayerGui") return end
+    add("--- DUMP SURGERY: " .. root:GetFullName() .. " ---")
+    local n = 0
+    for _, o in ipairs(root:GetDescendants()) do
+        if o:IsA("GuiObject") then
+            n += 1
+            local bits = { o.ClassName, o.Name, o.Visible and "vis" or "hid" }
+            local p, sz = o.AbsolutePosition, o.AbsoluteSize
+            bits[#bits + 1] = ("pos=%d,%d size=%dx%d"):format(p.X, p.Y, sz.X, sz.Y)
+            if o:IsA("TextLabel") or o:IsA("TextButton") then bits[#bits + 1] = ('text="%s"'):format(o.Text) end
+            if o:IsA("ImageLabel") or o:IsA("ImageButton") then bits[#bits + 1] = "img=" .. tostring(o.Image) end
+            local at = {}
+            for k, v in pairs(o:GetAttributes()) do at[#at + 1] = k .. "=" .. tostring(v) end
+            if #at > 0 then bits[#bits + 1] = "attr{" .. table.concat(at, ",") .. "}" end
+            local depth = #o:GetFullName():gsub("[^%.]", "") - #root:GetFullName():gsub("[^%.]", "")
+            add(("  %s%s"):format(("  "):rep(math.max(depth - 1, 0)), table.concat(bits, " | ")))
+        end
+    end
+    add(("--- selesai dump surgery (%d objek) ---"):format(n))
 end
 
 conn(UIS.InputBegan:Connect(onPress))
@@ -405,7 +459,7 @@ local function autoLoop()
     while S.Alive do
         task.wait(0.1)
         if Auto.On then
-            if not S.Active then
+            if not S.Real then
                 -- tidak ada layar surgery: tunggu (mulai Surg-E manual)
                 if mem then Auto.Done += 1 add("AUTO layar surgery selesai / hilang (selesai ke-" .. Auto.Done .. ")") end
                 mem = nil
@@ -470,6 +524,8 @@ if okUI and WindUI then
             pcall(function() WindUI:Notify({ Title = "Surgery Spy", Content = "Disimpan ke n4thSurgery_log.txt", Duration = 4 }) end)
         end
     end
+    tab:Toggle({ Title = "Mode lebar (catat semua teks UI baru)", Desc = "Nyalakan kalau layar surgery tidak terdeteksi. Matikan setelah ketemu", Default = true,
+        Callback = function(v) S.Wide = v and true or false end })
     tab:Button({ Title = "Salin 60 baris terakhir", Callback = function()
         local from = math.max(1, #S.Log - 59)
         out(table.concat(S.Log, "\n", from), "60 baris")
@@ -478,6 +534,7 @@ if okUI and WindUI then
     tab:Button({ Title = "Simpan ke file", Callback = function()
         if writefile then pcall(writefile, "n4thSurgery_log.txt", table.concat(S.Log, "\n")) end
     end })
+    tab:Button({ Title = "Dump Surgery lengkap", Desc = "Buka layar Surg-E (pasien + alat terlihat), lalu tekan. Isi: nama, posisi, gambar, teks tiap slot", Callback = dumpSurgery })
     tab:Button({ Title = "Dump struktur GUI", Desc = "Buka layar Surg-E dulu, lalu tekan ini", Callback = dumpGui })
     tab:Button({ Title = "Hapus log", Callback = function() S.Log = {} S.PressN = 0 end })
     local atab = S.Window:Tab({ Title = "Auto Surgery", Icon = "heart-pulse" })
